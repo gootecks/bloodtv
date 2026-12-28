@@ -24,6 +24,32 @@ pub struct Epg {
 
 pub fn Epg.empty() -> Epg { Epg {} }
 
+/// Reconstructs an `Epg` index from a flat slice of programmes (e.g., loaded from SQLite cache).
+pub fn Epg.from_programs(programs: [Program]) -> Epg {
+    let epg = Epg {}
+    for p in programs {
+        let copy = p.clone()
+        copy.channel_id = ascii_lower(copy.channel_id.trim().clone())
+        if !copy.channel_id.is_empty() && !copy.title.is_empty() && copy.stop > copy.start {
+            epg.insert_program(move copy)
+        }
+    }
+    epg
+}
+
+/// Returns all programmes stored in the EPG index (for persisting to SQLite cache).
+pub fn Epg.all_programs(epg: Epg) -> Vec<Program> {
+    let out: Vec<Program> = []
+    for k in epg.by_channel.keys() {
+        if epg.by_channel.get_cloned(k) is .Some(list) {
+            for p in list {
+                out.push(p.clone())
+            }
+        }
+    }
+    out
+}
+
 /// Decompresses gzip-encoded bytes (magic `0x1F 0x8B`), or returns `raw` unchanged if plain XML.
 pub fn gunzip_if_needed(raw: [u8]) -> Vec<u8> {
     if raw.len() < 2 || raw[0] != 0x1F || raw[1] != 0x8B {

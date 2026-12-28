@@ -150,10 +150,10 @@ test "App.hear handles every filter, search, playback, volume, mute, zap, overla
 
     a.pending = []
     a.hear(.SelectPlaylist(0))
-    assert a.pending[0] is .LoadUrl(_, _)
+    assert a.pending[0] is .LoadPlaylistCached(s0) && !s0.is_file
     a.pending = []
     a.hear(.SelectPlaylist(1))
-    assert a.pending[0] is .LoadFile(_, _)
+    assert a.pending[0] is .LoadPlaylistCached(s1) && s1.is_file
 
     a.hear(.LoadSamplePlaylist)
     assert a.active_playlist_name == "Built-in Test Streams"
@@ -169,11 +169,13 @@ test "headless render_look renders guide, player, dialog, empty, and notice UI s
         let p3 = dir.join("dialog.png")?
         let p4 = dir.join("epg.png")?
         let p5 = dir.join("float.png")?
+        let p6 = dir.join("update.png")?
         assert render_look("guide", p1)
         assert render_look("player", p2)
         assert render_look("dialog", p3)
         assert render_look("epg", p4)
         assert render_look("float", p5)
+        assert render_look("update", p6)
         assert std.sys.Fs.exists(p1)?
         assert std.sys.Fs.exists(p2)?
         assert std.sys.Fs.exists(p3)?
@@ -196,9 +198,15 @@ test "run_playlist_fetcher fetches M3U over loopback and handles errors, plus su
         let port = std.sys.Net.local_port(listener)?
         let raw_fd = listener.borrow().raw_fd()
 
+        let cache_dir = std.r#test.TempDir.with_prefix("bloodtv-fetch-cache-")?
+        defer { let _ = try cache_dir.close() }
+        let cache_db = cache_dir.join("cache.db")?
+        let loop_url = "http://127.0.0.1:${port}/p.m3u"
+        let loop_key = playlist_cache_key_parts(loop_url, "", false)
+
         let jobs: Shared<Mutex<Vec<FetchJob>>> = Shared.new_mutex<Vec<FetchJob>>([
-            .M3uUrl("Loopback", "http://127.0.0.1:${port}/p.m3u")
-            .M3uUrl("Bad", "ftp://invalid")
+            .M3uUrl("Loopback", loop_url.clone(), loop_key.clone())
+            .M3uUrl("Bad", "ftp://invalid", playlist_cache_key_parts("ftp://invalid", "", false))
         ])
         defer Shared.release_mutex(move jobs)
         let inbox: Shared<Mutex<Vec<FetchResult>>> = Shared.new_mutex<Vec<FetchResult>>([])
@@ -223,7 +231,7 @@ test "run_playlist_fetcher fetches M3U over loopback and handles errors, plus su
                 let q = jobs.share()
                 let out = inbox.share()
                 let st = stop.share()
-                run_playlist_fetcher(q, out, st)
+                run_playlist_fetcher(q, out, cache_db.clone(), st)
                 Shared.release_mutex(move q)
                 Shared.release_mutex(move out)
                 Shared.release_atomic(move st)
@@ -244,6 +252,7 @@ test "run_playlist_fetcher fetches M3U over loopback and handles errors, plus su
         assert results.len() == 2
         assert results[0].error.is_empty() && results[0].channels.len() == 1 && results[0].channels[0].name == "Loopback TV"
         assert !results[1].error.is_empty()
+        assert load_playlist_cache(cache_db, loop_key) is .Some(cached) && cached.channels.len() == 1
     }
 }
 
@@ -339,5 +348,255 @@ test "v0.3.0 state transitions: Xtream dialog, playlist refresh/remove, TV Guide
     if a.watching is .Some(w) {
         assert w.audio_selected == 1
         assert w.sub_selected is .None
+    }
+
+    // Xtream Series navigation, Season switching, Episode playback, and VOD resume formatting
+    assert format_duration_mmss(95.0) == "01:35"
+    assert format_duration_mmss(3725.0) == "1:02:05"
+    a.library.playlists = [bloodtv.core.PlaylistSource {
+        name: "Xtr"
+        location: "http://xt.local:8080"
+        is_xtream: true
+        username: "u"
+        password: "p"
+    }]
+    a.library.active_playlist = 0
+    a.set_series([bloodtv.core.SeriesItem { series_id: "12", name: "Severance", group: "Drama", rating: "8.7" }])
+    a.hear(.SelectFilter(.Series))
+    a.hear(.OpenSeries(0))
+    assert a.loading_series_info
+    let cfg = bloodtv.core.XtreamConfig { server: "http://xt.local:8080", username: "u", password: "p" }
+    let sinfo = bloodtv.core.parse_xtream_series_info(
+        cfg,
+        "12",
+        "{\"info\":{\"name\":\"Severance\"},\"episodes\":{\"1\":[{\"id\":\"101\",\"episode_num\":1,\"title\":\"Pilot\",\"container_extension\":\"mp4\"}],\"2\":[{\"id\":\"201\",\"episode_num\":1,\"title\":\"S2E1\",\"container_extension\":\"mp4\"}]}}",
+    )
+    a.set_series_info(move sinfo)
+    assert !a.loading_series_info && a.active_season == 1
+    a.hear(.SelectSeason(2))
+    assert a.active_season == 2
+    a.pending = []
+    a.hear(.PlayEpisode(0))
+    assert !a.pending.is_empty() && a.pending[0] is .PlayChannel(ep_c, _) && ep_c.is_vod
+    a.hear(.CloseSeries)
+    assert a.active_series is .None
+
+    // Sync dialog & Backup effects
+    a.pending = []
+    a.hear(.OpenSyncDialog)
+    assert a.sync_dialog_open && a.pending[0] is .StartLanSync
+    a.pending = []
+    a.hear(.ExportBackup)
+    assert a.pending[0] is .ExportBackupPanel
+    a.pending = []
+    a.hear(.ImportBackup)
+    assert a.pending[0] is .ImportBackupPanel
+    a.pending = []
+    a.hear(.CloseSyncDialog)
+    assert !a.sync_dialog_open && a.pending[0] is .StopLanSync
+}
+
+test "SQLite channel & EPG cache persists playlists, paged queries, group counts, EPG windows, and instant startup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, bloodtv.sources.Net, bloodtv.player.Av, bloodtv.window.AppKit, bloodtv.window.Layers, bloodtv.window.Panels, bloodtv.window.MediaDeck, mackit.base.Cf, mackit.base.Runtime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodtv-sqlite-cache-")?
+        defer { let _ = try dir.close() }
+        let db_path = dir.join("cache.db")?
+
+        let src = bloodtv.core.PlaylistSource {
+            name: "Demo Xtream"
+            location: "http://provider.example:8080"
+            is_xtream: true
+            username: "alice"
+            password: "pw"
+        }
+        let key = playlist_cache_key(src)
+        assert load_playlist_cache(db_path, key) is .None
+        assert load_group_counts_cache(db_path, key).is_empty()
+        assert load_playlist_page(db_path, key, "", false, "", 10, 0).is_empty()
+
+        let chs: Vec<bloodtv.core.Channel> = [
+            bloodtv.core.Channel { id: "ch1", name: "Sky Sports 1", url: "http://ex/1.ts", group: "Sports", logo: "https://l/1.png", tvg_name: "Sky1", user_agent: "UA", referrer: "Ref", duration: -1, is_vod: false }
+            bloodtv.core.Channel { id: "ch2", name: "BBC News", url: "http://ex/2.ts", group: "News", is_vod: false }
+            bloodtv.core.Channel { id: "vod.1", name: "Dune Part Two", url: "http://ex/dune.mp4", group: "Movies", is_vod: true }
+            bloodtv.core.Channel { id: "ch3", name: "Sky Sports F1", url: "http://ex/3.ts", group: "Sports", is_vod: false }
+        ]
+        assert save_playlist_cache(db_path, key, "Demo Xtream", chs.view_of(), "https://epg.example/guide.xml", 1_798_390_000)
+
+        let .Some(loaded) = load_playlist_cache(db_path, key) else { assert false; return }
+        assert loaded.title == "Demo Xtream"
+        assert loaded.epg_url == "https://epg.example/guide.xml"
+        assert loaded.updated_unix == 1_798_390_000
+        assert loaded.channels.len() == 4
+        assert loaded.channels[0].user_agent == "UA" && loaded.channels[0].referrer == "Ref"
+        assert loaded.channels[2].is_vod
+
+        let groups = load_group_counts_cache(db_path, key)
+        assert groups.len() == 3
+        assert groups[0].name == "Sports" && groups[0].count == 2
+        assert groups[1].name == "News" && groups[1].count == 1
+        assert groups[2].name == "Movies" && groups[2].count == 1
+
+        // Paged & filtered SQL queries
+        let p_sports = load_playlist_page(db_path, key, "Sports", false, "", 1, 1)
+        assert p_sports.len() == 1 && p_sports[0].name == "Sky Sports F1"
+        let p_vod = load_playlist_page(db_path, key, "", true, "Dune", 10, 0)
+        assert p_vod.len() == 1 && p_vod[0].id == "vod.1"
+
+        // EPG save, expired pruning, load, and indexed window query
+        let epg_xml = "<tv><programme start=\"20200101000000 +0000\" stop=\"20200101010000 +0000\" channel=\"ch1\"><title>Expired</title></programme><programme start=\"20261227160000 +0000\" stop=\"20261227170000 +0000\" channel=\"ch1\"><title>Live F1</title><desc>GP</desc></programme><programme start=\"20261227170000 +0000\" stop=\"20261227180000 +0000\" channel=\"ch1\"><title>Podium</title></programme></tv>"
+        let epg = bloodtv.core.parse_xmltv(std.bytes.of_str(epg_xml))
+        let .Some(t0) = bloodtv.core.parse_xmltv_time("20261227150000 +0000") else { assert false; return }
+        assert save_epg_cache(db_path, "https://epg.example/guide.xml", epg, t0, t0 + 100)
+
+        let .Some((loaded_epg, epg_upd)) = load_epg_cache(db_path, "https://epg.example/guide.xml", t0) else { assert false; return }
+        assert loaded_epg.total_programs == 2 && epg_upd == t0 + 100
+        let win = query_epg_window_cache(db_path, "https://epg.example/guide.xml", "CH1", t0, t0 + 10_800)
+        assert win.len() == 2 && win[0].title == "Live F1" && win[1].title == "Podium"
+
+        // Instant startup from SQLite cache with no initial_playlist argument
+        let lib = bloodtv.core.Library {
+            playlists: [src.clone()]
+            active_playlist: 0
+            epg_url: "https://epg.example/guide.xml"
+        }
+        std.sys.write_text(dir.join("library.json")?, std.json.encode(lib))?
+        let code = run_gui_with(.None, [.SelectPlaylist(0), .RemovePlaylist(0), .Tick], .Some(dir.path().clone()))
+        assert code == 0
+
+        // After RemovePlaylist(0), cache entry is deleted
+        assert load_playlist_cache(db_path, key) is .None
+        assert delete_playlist_cache(db_path, key)
+    }
+}
+
+test "update dialog, background checks, install, and relaunch transitions" {
+    // A development binary has no version, so it never checks.
+    let a = App.with_samples()
+    a.hear(.OpenUpdateDialog)
+    assert a.update_dialog_open && a.pending.is_empty()
+    let (dev_title, _) = update_text(a)
+    assert dev_title == "Development Build"
+    a.hear(.CloseUpdateDialog)
+
+    // A background check that fails stays quiet; one that finds an update offers it.
+    a.app_version = "0.5.0"
+    a.hear(.CheckUpdate)
+    assert a.update_stage is .Checking && a.pending == [.CheckUpdate]
+    a.hear(.CheckUpdate)
+    assert a.pending.len() == 1
+    a.set_update_stage(.Failed("offline"))
+    assert a.update_stage is .Idle && a.notice.is_empty()
+
+    a.pending = []
+    a.hear(.OpenUpdateDialog)
+    assert a.pending == [.CheckUpdate]
+    a.set_update_stage(.Failed("offline"))
+    assert a.update_stage is .Failed(_)
+    a.hear(.CheckUpdate)
+    let info = bloodtv.core.UpdateInfo { version: "0.6.0", zip_url: "https://gh/a.zip" }
+    a.set_update_stage(.Available(info.clone()))
+
+    // Relaunch does nothing until the update is installed.
+    a.pending = []
+    a.hear(.RelaunchApp)
+    assert a.pending.is_empty()
+    a.hear(.InstallUpdate)
+    a.hear(.InstallUpdate)
+    assert a.pending == [.InstallUpdate(info)]
+    a.hear(.CloseUpdateDialog)
+    a.set_update_stage(.Ready("0.6.0"))
+    assert a.notice.contains("0.6.0")
+    a.pending = []
+    a.hear(.OpenUpdateDialog)
+    assert a.pending.is_empty()
+    a.hear(.RelaunchApp)
+    assert a.pending == [.Relaunch]
+
+    assert a.library.auto_update_check
+    a.hear(.ToggleAutoUpdateCheck)
+    assert !a.library.auto_update_check
+    a.hear(.OpenEpgDialog)
+    assert !a.update_dialog_open
+}
+
+test "bundle paths and Info.plist versions are read exactly" {
+    assert bundle_of_exe("/Applications/BloodTV.app/Contents/MacOS/bloodtv") == .Some("/Applications/BloodTV.app")
+    assert bundle_of_exe("/usr/local/bin/bloodtv") is .None
+    let plist = "<dict><key>A</key><true/><key>CFBundleShortVersionString</key><string>1.2.3</string></dict>"
+    assert plist_string(plist, "CFBundleShortVersionString") == .Some("1.2.3")
+    assert plist_string(plist, "A") is .None
+    assert plist_string(plist, "Missing") is .None
+}
+
+/// Writes an ad-hoc signed BloodTV.app of `version` into `dir` and returns its path.
+priv fn make_test_app(dir: str, version: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let app = std.path.join(dir, "BloodTV.app")
+    let macos = std.path.join(app, "Contents/MacOS")
+    std.sys.Fs.make_dir_all(macos)?
+    std.sys.write_text(std.path.join(app, "Contents/Info.plist"), "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.bloodtv.BloodTV</string><key>CFBundleExecutable</key><string>bloodtv</string><key>CFBundleShortVersionString</key><string>${version}</string></dict></plist>")?
+    assert tool_ok("/bin/cp", ["/bin/echo", std.path.join(macos, "bloodtv")])
+    assert tool_ok("/usr/bin/codesign", ["--force", "--sign", "-", app.clone()])
+    app
+}
+
+test "install_update swaps in a verified app and leaves the old one alone on every failed check" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodtv-update-")?
+        defer { let _ = try dir.close() }
+        let installed_dir = dir.join("installed")?
+        let new_dir = dir.join("new")?
+        let path = make_test_app(installed_dir, "0.5.0")?
+        let fresh = make_test_app(new_dir, "0.6.0")?
+        let zip_path = dir.join("u.zip")?
+        assert tool_ok("/usr/bin/ditto", ["-c", "-k", "--keepParent", fresh, zip_path.clone()])
+        let zip = std.sys.Fs.read(zip_path)?
+
+        let app = RunningApp { path: path.clone(), version: "0.5.0" }
+        let adhoc = TrustPolicy { requirement: "=identifier \"dev.bloodtv.BloodTV\"", notarized: false }
+        let info = bloodtv.core.UpdateInfo { version: "0.6.0", sha256: sha256_hex(zip.view_of()) }
+
+        // Wrong checksum, not our signature, a version other than the one offered, not a zip, no bundle
+        let bad_sum = bloodtv.core.UpdateInfo { version: "0.6.0", sha256: "00" }
+        assert install_update(app, bad_sum, zip.view_of(), adhoc) is .Failed(m1) && m1.contains("damaged")
+        assert install_update(app, info, zip.view_of(), release_policy()) is .Failed(m2) && m2.contains("signature")
+        let other = bloodtv.core.UpdateInfo { version: "0.7.0" }
+        assert install_update(app, other, zip.view_of(), adhoc) is .Failed(m3) && m3.contains("expected version")
+        assert install_update(app, bloodtv.core.UpdateInfo { version: "0.6.0" }, std.bytes.of_str("nope").view_of(), adhoc) is .Failed(_)
+        assert install_update(RunningApp {}, info, zip.view_of(), adhoc) is .Failed(_)
+        assert bundle_version(path) == "0.5.0"
+
+        assert install_update(app, info, zip.view_of(), adhoc) == .Ready("0.6.0")
+        assert bundle_version(path) == "0.6.0"
+        assert !std.sys.Fs.exists(std.path.join(installed_dir, ".BloodTV-update"))?
+    }
+}
+
+test "check_for_update reports available, current, and rate-limited replies over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodtv.sources.Net, mackit.base.Cf, mackit.base.Runtime } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let raw_fd = listener.borrow().raw_fd()
+        let url = "http://127.0.0.1:${port}/latest"
+        let body = "{\"tag_name\":\"v0.6.0\",\"assets\":[]}"
+        scope {
+            let srv = fork {
+                let fd = std.os.from_raw(raw_fd)
+                for i in 0..3u64 {
+                    if (try std.sys.Net.accept(fd)) is .Ok(c) {
+                        let req = std.bytes.Bytes.with_capacity(256)
+                        let _ = try std.sys.Net.recv_upto(c, mut req, 1024)
+                        let status = if i < 2 { "200 OK" } else { "403 Forbidden" }
+                        let _ = try std.sys.Net.send(c, std.bytes.of_str("HTTP/1.1 ${status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"))
+                        std.sys.Net.close_quiet(move c)
+                    }
+                }
+                let _ = std.os.into_raw(move fd)
+            }
+            assert check_for_update(url, "0.5.0", { => true }) is .Available(info) && info.version == "0.6.0"
+            assert check_for_update(url, "0.6.0", { => true }) is .UpToDate
+            assert check_for_update(url, "0.5.0", { => true }) is .Failed(why) && why.contains("limiting")
+            std.tasks.Task.join_ok(move srv)
+        }
     }
 }

@@ -3,6 +3,8 @@ namespace bloodtv.player
 
 test "Moment.seconds handles valid, invalid, indefinite, and zero-scale CMTime values" {
     assert Moment { value: 2500, scale: 1000, flags: 1, epoch: 0 }.seconds() == 2.5
+    assert Moment.from_seconds(42.5).seconds() == 42.5
+    assert Moment.from_seconds(-5.0).seconds() == 0.0
     assert Moment { value: 1000, scale: 1000, flags: 0, epoch: 0 }.seconds() == 0.0
     assert Moment { value: 1000, scale: 1000, flags: 1 | 0x10, epoch: 0 }.seconds() == 0.0
     assert Moment { value: 1000, scale: 0, flags: 1, epoch: 0 }.seconds() == 0.0
@@ -27,6 +29,9 @@ test "MacPlayer open, raw, tend, state, pause, play, volume, mute, and idempoten
             p.set_volume(0.5)
             p.set_muted(true)
             p.set_muted(false)
+            let _ = p.position_seconds()
+            let _ = p.duration_seconds()
+            p.seek(15.0)
             let tl = p.tracks()
             assert tl.audio.is_empty() && tl.subtitles.is_empty()
             p.select_audio(0)
@@ -39,6 +44,9 @@ test "MacPlayer open, raw, tend, state, pause, play, volume, mute, and idempoten
             p.pause()
             p.set_volume(0.2)
             p.set_muted(true)
+            assert p.position_seconds() == 0.0
+            assert p.duration_seconds() == 0.0
+            p.seek(15.0)
             let _ = p.tracks()
             p.select_audio(0)
             p.select_subtitle(.None)

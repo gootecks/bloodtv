@@ -122,3 +122,54 @@ Java_com_bloodtv_tv_NativeCore_nativeParseXmltvJson(
     (*env)->ReleaseByteArrayElements(env, channelIdsJson, ids_buf, JNI_ABORT);
     return out;
 }
+
+JNIEXPORT jstring JNICALL
+Java_com_bloodtv_tv_NativeCore_nativeParseXtreamSeriesJson(JNIEnv *env, jclass clazz, jbyteArray reqJson) {
+    (void)clazz;
+    if (reqJson == NULL) {
+        return (*env)->NewStringUTF(env, "[]");
+    }
+    jsize n = (*env)->GetArrayLength(env, reqJson);
+    jbyte *buf = (*env)->GetByteArrayElements(env, reqJson, NULL);
+    blood_thread_enter();
+    uint64_t out_len = 0;
+    uint8_t *ptr = bloodtv_parse_xtream_series_json((const uint8_t *)buf, (size_t)(n > 0 ? n : 0), &out_len);
+    jstring out = take_blood_string(env, ptr, out_len);
+    blood_thread_leave();
+    (*env)->ReleaseByteArrayElements(env, reqJson, buf, JNI_ABORT);
+    return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_bloodtv_tv_NativeCore_nativeParseXtreamSeriesInfoJson(JNIEnv *env, jclass clazz, jbyteArray reqJson) {
+    (void)clazz;
+    if (reqJson == NULL) {
+        return (*env)->NewStringUTF(env, "{\"series_id\":\"\",\"name\":\"\",\"plot\":\"\",\"cover\":\"\",\"seasons\":[],\"episodes\":[]}");
+    }
+    jsize n = (*env)->GetArrayLength(env, reqJson);
+    jbyte *buf = (*env)->GetByteArrayElements(env, reqJson, NULL);
+    blood_thread_enter();
+    uint64_t out_len = 0;
+    uint8_t *ptr = bloodtv_parse_xtream_series_info_json((const uint8_t *)buf, (size_t)(n > 0 ? n : 0), &out_len);
+    jstring out = take_blood_string(env, ptr, out_len);
+    blood_thread_leave();
+    (*env)->ReleaseByteArrayElements(env, reqJson, buf, JNI_ABORT);
+    return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_bloodtv_tv_NativeCore_nativeParseBackupJson(JNIEnv *env, jclass clazz, jbyteArray rawBytes) {
+    (void)clazz;
+    if (rawBytes == NULL) {
+        return (*env)->NewStringUTF(env, "");
+    }
+    jsize n = (*env)->GetArrayLength(env, rawBytes);
+    jbyte *buf = (*env)->GetByteArrayElements(env, rawBytes, NULL);
+    blood_thread_enter();
+    uint64_t out_len = 0;
+    uint8_t *ptr = bloodtv_parse_backup_json((const uint8_t *)buf, (size_t)(n > 0 ? n : 0), &out_len);
+    jstring out = take_blood_string(env, ptr, out_len);
+    blood_thread_leave();
+    (*env)->ReleaseByteArrayElements(env, rawBytes, buf, JNI_ABORT);
+    return out;
+}

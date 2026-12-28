@@ -302,6 +302,8 @@ test "XMLTV EPG parser handles timestamps, timezones, CDATA, gzip fallback, and 
 """
     let epg = parse_xmltv(std.bytes.of_str(xml_doc))
     assert epg.total_programs == 2
+    let roundtrip = Epg.from_programs(epg.all_programs().view_of())
+    assert roundtrip.total_programs == 2
 
     let .Some(mid) = parse_xmltv_time("20261227163000 +0000") else { assert false; return }
     let nn = epg.now_next("bbc.one", mid)
@@ -348,6 +350,75 @@ test "Xtream Codes URL builders and Live/VOD JSON decoders" {
     let combined: Vec<Channel> = [live[0].clone(), vod[0].clone()]
     assert filter_vod_channels(combined.view_of(), "").len() == 1
     assert filter_vod_channels(combined.view_of(), "dune").len() == 1
+
+    // Series list, SeriesInfo (seasons + episodes), Episode.to_channel, and VOD resume positions
+    assert cfg.series_stream_url("77", "mkv") == "http://provider.example:8080/series/alice/secret/77.mkv"
+    assert cfg.series_stream_url("77", "") == "http://provider.example:8080/series/alice/secret/77.mp4"
+    assert cfg.series_info_url("12") == "http://provider.example:8080/player_api.php?username=alice&password=secret&action=get_series_info&series_id=12"
+
+    let ser_cats = parse_xtream_categories("[{\"category_id\":\"5\",\"category_name\":\"Drama\"}]")
+    let ser_list = parse_xtream_series("[{\"series_id\":12,\"name\":\"Severance\",\"category_id\":\"5\",\"cover\":\"https://l/s.jpg\",\"plot\":\"Office thriller\",\"rating\":\"8.7\"}]", ser_cats)
+    assert ser_list.len() == 1 && ser_list[0].name == "Severance" && ser_list[0].group == "Drama"
+    assert filter_series(ser_list.view_of(), "").len() == 1
+    assert filter_series(ser_list.view_of(), "sever").len() == 1
+
+    let sinfo_json = "{\"info\":{\"name\":\"Severance\",\"plot\":\"Office\",\"cover\":\"https://l/s.jpg\"},\"episodes\":{\"2\":[{\"id\":\"201\",\"episode_num\":1,\"title\":\"Hello Ms. Cobel\",\"container_extension\":\"mp4\",\"info\":{\"duration_secs\":3000}}],\"1\":[{\"id\":\"102\",\"episode_num\":2,\"title\":\"Half Loop\",\"container_extension\":\"mkv\"},{\"id\":\"101\",\"episode_num\":1,\"title\":\"Good News\",\"container_extension\":\"mp4\"}]}}"
+    let sinfo = parse_xtream_series_info(cfg, "12", sinfo_json)
+    assert sinfo.seasons.len() == 2 && sinfo.seasons[0] == 1 && sinfo.seasons[1] == 2
+    assert sinfo.episodes.len() == 3
+    assert sinfo.episodes[0].id == "101" && sinfo.episodes[1].id == "102" && sinfo.episodes[2].id == "201"
+    let ep_ch = sinfo.episodes[0].to_channel("Severance")
+    assert ep_ch.is_vod && ep_ch.url == "http://provider.example:8080/series/alice/secret/101.mp4" && ep_ch.name.contains("S01E01")
+
+    let lib = Library {}
+    assert lib.resume_position(ep_ch.url) == 0.0
+    lib.set_resume_position(ep_ch.url, 3.0, 1000.0)
+    assert lib.resume_position(ep_ch.url) == 0.0 // < 5s ignored
+    lib.set_resume_position(ep_ch.url, 125.0, 1000.0)
+    assert lib.resume_position(ep_ch.url) == 125.0
+    lib.set_resume_position(ep_ch.url, 960.0, 1000.0)
+    assert lib.resume_position(ep_ch.url) == 0.0 // >= 95% auto-cleared
+}
+
+test "JSON backup export/parse/merge and pure-Blood QR encoder (Versions 1-4)" {
+    let lib = Library {
+        playlists: [
+            PlaylistSource { name: "Local", location: "/tmp/a.m3u", is_file: true }
+            PlaylistSource { name: "Xtream", location: "http://xt.example:8080", is_xtream: true, username: "u", password: "p" }
+        ]
+        favorites: ["http://tv.example/1.ts"]
+        recents: ["http://tv.example/1.ts"]
+        resume_positions: [ResumeEntry { url: "http://tv.example/m.mp4", position_secs: 120.0, duration_secs: 3600.0 }]
+        epg_url: "https://epg.example/guide.xml"
+    }
+    let full_json = export_backup_json(lib, 1_798_390_000, false)
+    let lan_json = export_backup_json(lib, 1_798_390_000, true)
+    assert full_json.contains("/tmp/a.m3u")
+    assert !lan_json.contains("/tmp/a.m3u") && lan_json.contains("http://xt.example:8080")
+
+    let .Some(bundle) = parse_backup_json(full_json) else { assert false; return }
+    assert bundle.version == BACKUP_VERSION && bundle.playlists.len() == 2
+    assert parse_backup_json("not-json") is .None
+    assert parse_backup_json("{\"version\":999}") is .None
+
+    let dst = Library {}
+    assert merge_backup(mut dst, bundle.clone(), false) == 2
+    assert dst.playlists.len() == 2 && dst.favorites.len() == 1 && dst.epg_url == "https://epg.example/guide.xml"
+    assert dst.resume_position("http://tv.example/m.mp4") == 120.0
+    assert merge_backup(mut dst, bundle, true) == 2
+
+    // Pure-Blood QR encoder across versions 1..4 + oversize rejection
+    let .Some(q1) = encode_qr("http://1.2.3.4/AB") else { assert false; return }
+    assert q1.version == 1 && q1.size == 21 && q1.get(0, 0) && !q1.get(99, 99)
+    let .Some(q2) = encode_qr("http://192.168.1.42:54321/A7K9M2") else { assert false; return }
+    assert q2.version == 2 && q2.size == 25
+    let .Some(q3) = encode_qr("http://192.168.100.200:54321/sync/A7K9M2") else { assert false; return }
+    assert q3.version == 3 && q3.size == 29
+    let .Some(q4) = encode_qr("http://192.168.100.200:54321/sync/ABCDEF1234567890ABCDEF123456") else { assert false; return }
+    assert q4.version == 4 && q4.size == 33
+    let (rgba, w, h) = q2.to_rgba(4, 2)
+    assert w == (25 + 4) * 4 && h == w && rgba.len() == (w * h * 4).to_u64()
+    assert encode_qr("123456789012345678901234567890123456789012345678901234567890123456789012345678901") is .None
 }
 
 test "Library.remove_playlist and Epg.programs_in_window with format_hhmm" {
@@ -376,4 +447,22 @@ test "Library.remove_playlist and Epg.programs_in_window with format_hhmm" {
     assert format_hhmm(t0) == "16:00"
     assert format_hhmm(t0 + 1800) == "16:30"
     assert format_hhmm(-3600) == "23:00"
+}
+
+test "update versions compare numerically and GitHub release JSON yields the Mac zip and digest" {
+    assert is_newer_version("v0.10.0", "0.9.9")
+    assert is_newer_version("1.0.0", "0.99.99")
+    assert is_newer_version("0.5.1", "0.5.0")
+    assert !is_newer_version("0.5.0", "0.5.0")
+    assert !is_newer_version("0.4.9", "0.5.0")
+    assert !is_newer_version("0.6.0-beta", "0.5.0")
+    assert !is_newer_version("0.6.0", "")
+
+    let raw = "{\"tag_name\":\"v0.6.0\",\"html_url\":\"https://gh/r\",\"assets\":[{\"name\":\"BloodTV-0.6.0-macos-arm64.dmg\",\"browser_download_url\":\"https://gh/a.dmg\"},{\"name\":\"BloodTV-0.6.0-macos-arm64.zip\",\"browser_download_url\":\"https://gh/a.zip\",\"digest\":\"sha256:abc123\"}]}"
+    let .Some(info) = parse_release_json(raw) else { assert false; return }
+    assert info == UpdateInfo { version: "0.6.0", page_url: "https://gh/r", zip_url: "https://gh/a.zip", sha256: "abc123" }
+
+    assert parse_release_json("{\"tag_name\":\"v0.6.0\",\"assets\":[]}") is .Some(bare) && bare.zip_url.is_empty()
+    assert parse_release_json("{\"message\":\"Not Found\"}") is .None
+    assert parse_release_json("<html>") is .None
 }

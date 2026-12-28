@@ -1,7 +1,7 @@
 /// BloodTV application state, GPU UI views, and main event loop.
 Package {
     name: "bloodtv"
-    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "bloodtv.core" }
@@ -13,6 +13,7 @@ Package {
         Dep { name: "mackit.base", source: .Git { url: "https://github.com/erik-kroon/mackit.git", tag: "v0.1.0", path: "base" }, allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
     ffi: Ffi {
         symbols: ["CFRunLoopRunInMode"]

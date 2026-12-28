@@ -9,14 +9,14 @@ Package {
     ffi: Ffi {
         symbols: [
             "AVPlayerLayer", "CGColor", "MPNowPlayingInfoCenter", "MPRemoteCommandCenter"
-            "NSColor", "NSCursor", "NSOpenPanel", "NSView"
+            "NSColor", "NSCursor", "NSOpenPanel", "NSSavePanel", "NSView"
             "URL", "addSubview:positioned:relativeTo:", "addTarget:action:", "blackColor"
             "blood_mac_nswindow", "bloodtv_media_*", "bounds", "contentView", "defaultCenter"
             "initWithFrame:", "isKindOfClass:", "isReadyForDisplay", "nextTrackCommand"
             "openPanel", "path", "pauseCommand", "playCommand", "playerLayerWithPlayer:"
-            "previousTrackCommand", "removeFromSuperview", "removeTarget:", "runModal"
+            "previousTrackCommand", "removeFromSuperview", "removeTarget:", "runModal", "savePanel"
             "setAutoresizingMask:", "setBackgroundColor:", "setEnabled:", "setHiddenUntilMouseMoves:"
-            "setLayer:", "setMessage:", "setNowPlayingInfo:", "setPlaybackState:", "setPlayer:"
+            "setLayer:", "setMessage:", "setNameFieldStringValue:", "setNowPlayingInfo:", "setPlaybackState:", "setPlayer:"
             "setPrompt:", "setWantsLayer:", "sharedCommandCenter", "styleMask", "subviews"
             "toggleFullScreen:", "togglePlayPauseCommand"
         ]

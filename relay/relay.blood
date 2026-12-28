@@ -633,5 +633,6 @@ priv fn describe_net_error(e: bloodtv.sources.NetError) -> str {
         .HttpStatus(code) => "Stream returned HTTP ${code}"
         .TooLarge => "Response too large"
         .Cancelled => "Cancelled"
+        .Transport(code) => "Stream connection failed (NSURLError -${code})"
     }
 }

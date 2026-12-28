@@ -42,6 +42,8 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
 
         if a.url_dialog_open { draw_url_dialog(a, mut v) }
         if a.epg_dialog_open { draw_epg_dialog(a, mut v) }
+        if a.sync_dialog_open { draw_sync_dialog(a, mut v) }
+        if a.update_dialog_open { draw_update_dialog(a, mut v) }
         if !a.notice.is_empty() { draw_notice(a, mut v) }
     }
 
@@ -95,10 +97,14 @@ priv fn bind_keys(a: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'o' }, cmd, .OpenFile)
     v.key(.Char { ch: 'l' }, cmd, .OpenUrlDialog)
     v.key(.Char { ch: 'e' }, cmd, .OpenEpgDialog)
+    v.key(.Char { ch: 's' }, cmd, .OpenSyncDialog)
+    v.key(.Char { ch: 'u' }, cmd, .OpenUpdateDialog)
     v.key(.Char { ch: 'r' }, cmd, .RefreshActive)
     v.key(.Char { ch: 'f' }, cmd, .ToggleFullscreen)
 
-    if a.shows_video_in_main() {
+    if a.update_dialog_open {
+        v.key(.Escape, plain, .CloseUpdateDialog)
+    } else if a.shows_video_in_main() {
         v.key(.Escape, plain, .StopWatching)
         v.key(.Space, plain, .TogglePause)
         v.key(.Char { ch: 'm' }, plain, .ToggleMute)
@@ -118,6 +124,8 @@ priv fn bind_keys(a: App, mut v: ui.View<Msg>) {
     } else if a.epg_dialog_open {
         v.key(.Escape, plain, .CloseEpgDialog)
         v.key(.Enter, plain, .SubmitEpgDialog)
+    } else if a.sync_dialog_open {
+        v.key(.Escape, plain, .CloseSyncDialog)
     } else {
         v.key(.Char { ch: 'g' }, plain, .ToggleTvGuide)
     }
@@ -149,6 +157,14 @@ priv fn draw_sidebar(a: App, mut v: ui.View<Msg>) {
             ui.kit.button(mut v, "add_url", "+ Source", btn_sec, .Dark, .OpenUrlDialog)
             ui.kit.button(mut v, "add_epg", "EPG", btn_sec, .Dark, .OpenEpgDialog)
         }
+        ui.kit.button(mut v, "sync_tv", "Sync to TV / Backup", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, .OpenSyncDialog)
+        let (upd_label, upd_kind): (str, ui.kit.ButtonKind) = match a.update_stage {
+            .Available(info) => ("Update to ${info.version}", .Primary)
+            .Installing(info) => ("Installing ${info.version}...", .Secondary)
+            .Ready(_) => ("Relaunch to Update", .Primary)
+            _ => ("Check for Updates", .Ghost)
+        }
+        ui.kit.button(mut v, "update", upd_label, ui.kit.ButtonStyle { kind: upd_kind, size: .Sm, fill: true }, .Dark, .OpenUpdateDialog)
 
         // Saved playlists section with Reload & Delete controls
         let sec_st = v.style(ui.Style { font: f_small(), color: .Some(c_muted()) })
@@ -178,6 +194,9 @@ priv fn draw_sidebar(a: App, mut v: ui.View<Msg>) {
         sidebar_item(mut v, "f_fav", "Favorites", "${a.library.favorites.len()}", a.filter is .Favorites, .SelectFilter(.Favorites))
         if a.vod_count > 0 {
             sidebar_item(mut v, "f_vod", "Movies (VOD)", "${a.vod_count}", a.filter is .Vod, .SelectFilter(.Vod))
+        }
+        if !a.series.is_empty() {
+            sidebar_item(mut v, "f_ser", "Series", "${a.series.len()}", a.filter is .Series, .SelectFilter(.Series))
         }
 
         v.scroll("groups_scroll", ui.Box { h: .Fill }) { mut v =>
@@ -226,6 +245,10 @@ priv fn draw_channel_browser(a: App, mut v: ui.View<Msg>) {
                     .All => a.active_playlist_name.clone()
                     .Favorites => "Favorites"
                     .Vod => "Movies (VOD)"
+                    .Series => match a.active_series {
+                        .Some(info) if !info.name.is_empty() => info.name.clone()
+                        _ => "Series"
+                    }
                     .Group(g) => g.clone()
                 }
                 let t_st = v.style(ui.Style { font: f_title(), color: .Some(c_text()) })
@@ -288,8 +311,10 @@ priv fn draw_channel_browser(a: App, mut v: ui.View<Msg>) {
             }
         }
 
-        // Main content: 2D TV Guide Timeline OR paginated channel list
-        if a.visible.is_empty() {
+        // Main content: Series browser, 2D TV Guide Timeline, OR paginated channel list
+        if a.filter is .Series {
+            draw_series_browser(a, mut v)
+        } else if a.visible.is_empty() {
             v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
                 let msg = if a.loading_playlist {
                     "Fetching playlist..."
@@ -548,8 +573,11 @@ priv fn draw_channel_row(a: App, vis_idx: u64, ch: bloodtv.core.Channel, mut v: 
                 }
             }
 
-            // Stream format badge (VOD / HLS / TS -> HLS / MP4)
-            let (kind_lbl, kind_col) = if ch.is_vod {
+            // Stream format badge (VOD / Resume / HLS / TS -> HLS / MP4)
+            let resume_s = if ch.is_vod { a.library.resume_position(ch.url) } else { 0.0 }
+            let (kind_lbl, kind_col) = if ch.is_vod && resume_s >= 5.0 {
+                ("Resume ${format_duration_mmss(resume_s)}", ui.Color.from_rgb(0x10B981, 0.28))
+            } else if ch.is_vod {
                 ("VOD", ui.Color.from_rgb(0xF59E0B, 0.28))
             } else {
                 match ch.stream_kind() {
@@ -795,6 +823,122 @@ priv fn draw_url_dialog(a: App, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_sync_dialog(a: App, mut v: ui.View<Msg>) {
+    let scrim = v.style(ui.Style { bg: .Some(c_scrim()) })
+    v.col("sync_scrim", ui.Box { h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
+        let card = v.style(ui.Style {
+            bg: .Some(c_sidebar())
+            border: .Some(c_border())
+            border_w: 1.0
+            radius: 14.0
+            pad: ui.Insets.xy(24.0, 22.0)
+        })
+        v.col("sync_card", ui.Box { w: .Fixed { pt: 460.0 }, gap: 14.0, style: card }) { mut v =>
+            let t_st = v.style(ui.Style { font: f_title(), color: .Some(c_text()) })
+            v.text("st", "Sync to Android TV & JSON Backup", t_st)
+            let sub_st = v.style(ui.Style { font: f_small(), color: .Some(c_muted()) })
+            v.text("ss", "Scan this QR code or enter the short LAN address in BloodTV for Android TV (same Wi-Fi). The server stops automatically when you close this dialog.", sub_st)
+
+            let qr_box_st = v.style(ui.Style {
+                bg: .Some(c_card())
+                border: .Some(c_border())
+                border_w: 1.0
+                radius: 12.0
+                pad: ui.Insets.xy(16.0, 14.0)
+            })
+            v.row("qr_panel", ui.Box { align: .Center, gap: 18.0, style: qr_box_st }) { mut v =>
+                if a.sync_qr is .Some(img_id) {
+                    let qr_st = v.style(ui.Style { radius: 8.0 })
+                    v.image_styled("qr_img", ui.Size { w: 164.0, h: 164.0 }, img_id, qr_st)
+                }
+                v.col("qr_info", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    let lbl_st = v.style(ui.Style { font: f_small(), color: .Some(c_muted()) })
+                    let code_st = v.style(ui.Style { font: f_title(), color: .Some(c_text()) })
+                    let url_st = v.style(ui.Style { font: f_mono(), color: .Some(c_live()) })
+                    v.text("sc_l", "PAIRING CODE", lbl_st)
+                    let code_txt = if a.sync_code.is_empty() { "Starting..." } else { a.sync_code.clone() }
+                    v.text("sc_v", code_txt, code_st)
+                    v.text("su_l", "LAN SYNC URL", lbl_st)
+                    let url_txt = if a.sync_url.is_empty() { "Preparing local server..." } else { a.sync_url.clone() }
+                    v.text_box("su_v", url_txt, .Fill, .Hug, url_st)
+                }
+            }
+
+            ui.kit.divider_oriented(mut v, "sync_div", .Horizontal, .Dark)
+
+            v.row("bk_btns", ui.Box { justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                v.row("bk_io", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "exp_bk", "Export JSON Backup", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ExportBackup)
+                    ui.kit.button(mut v, "imp_bk", "Import JSON Backup", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ImportBackup)
+                }
+                ui.kit.button(mut v, "sync_done", "Done", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .CloseSyncDialog)
+            }
+        }
+    }
+}
+
+priv fn draw_update_dialog(a: App, mut v: ui.View<Msg>) {
+    let scrim = v.style(ui.Style { bg: .Some(c_scrim()) })
+    v.col("upd_scrim", ui.Box { h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
+        let card = v.style(ui.Style {
+            bg: .Some(c_sidebar())
+            border: .Some(c_border())
+            border_w: 1.0
+            radius: 14.0
+            pad: ui.Insets.xy(22.0, 20.0)
+        })
+        v.col("upd_card", ui.Box { w: .Fixed { pt: 540.0 }, gap: 14.0, style: card }) { mut v =>
+            let (title, detail) = update_text(a)
+            let t_st = v.style(ui.Style { font: f_title(), color: .Some(c_text()) })
+            v.text("ut", title, t_st)
+            let sub_st = v.style(ui.Style { font: f_body(), color: .Some(c_muted()) })
+            v.text_box("us", detail, .Fill, .Hug, sub_st)
+
+            let auto_label = if a.library.auto_update_check { "Check at launch: On" } else { "Check at launch: Off" }
+            v.row("u_btns", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                ui.kit.button(mut v, "uauto", auto_label, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ToggleAutoUpdateCheck)
+                v.row("u_main", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    let main = ui.kit.ButtonStyle { kind: .Primary, size: .Md }
+                    let side = ui.kit.ButtonStyle { kind: .Secondary, size: .Md }
+                    match a.update_stage {
+                        .Available(info) => {
+                            ui.kit.button(mut v, "unotes", "What's New", side, .Dark, .OpenReleasePage)
+                            if !info.zip_url.is_empty() { ui.kit.button(mut v, "uinst", "Install Update", main, .Dark, .InstallUpdate) }
+                        }
+                        .Ready(_) => ui.kit.button(mut v, "urel", "Relaunch Now", main, .Dark, .RelaunchApp)
+                        .Failed(_) => {
+                            ui.kit.button(mut v, "upage", "Open GitHub", side, .Dark, .OpenReleasePage)
+                            ui.kit.button(mut v, "uretry", "Check Again", main, .Dark, .CheckUpdate)
+                        }
+                        _ => if a.app_version.is_empty() { ui.kit.button(mut v, "upage", "Open GitHub", side, .Dark, .OpenReleasePage) }
+                    }
+                    ui.kit.button(mut v, "uclose", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, .Dark, .CloseUpdateDialog)
+                }
+            }
+        }
+    }
+}
+
+/// Title and explanation for the update dialog.
+pub fn update_text(a: App) -> (str, str) {
+    if a.app_version.is_empty() {
+        return ("Development Build", "Only the packaged BloodTV app can update itself. Releases are on GitHub.")
+    }
+    match a.update_stage {
+        .Idle => ("Software Update", "You have BloodTV ${a.app_version}.")
+        .Checking => ("Checking for Updates...", "You have BloodTV ${a.app_version}.")
+        .UpToDate => ("BloodTV Is Up to Date", "BloodTV ${a.app_version} is the latest version.")
+        .Available(info) => if info.zip_url.is_empty() {
+            ("BloodTV ${info.version} Is Out", "This release has no Mac download yet. You have ${a.app_version}.")
+        } else {
+            ("BloodTV ${info.version} Is Available", "You have ${a.app_version}. Your playlists and favorites stay as they are.")
+        }
+        .Installing(info) => ("Installing BloodTV ${info.version}...", "Downloading and verifying the update. You can keep watching.")
+        .Ready(ver) => ("BloodTV ${ver} Is Installed", "Relaunch to start using it, or it will open next time.")
+        .Failed(why) => ("Couldn't Update", why.clone())
+    }
+}
+
 priv fn draw_epg_dialog(a: App, mut v: ui.View<Msg>) {
     let scrim = v.style(ui.Style { bg: .Some(c_scrim()) })
     v.col("epg_scrim", ui.Box { h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
@@ -844,4 +988,133 @@ priv fn draw_notice(a: App, mut v: ui.View<Msg>) {
             ui.kit.button(mut v, "nd", "OK", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .DismissNotice)
         }
     }
+}
+
+priv fn draw_series_browser(a: App, mut v: ui.View<Msg>) {
+    if a.active_series is .Some(info) {
+        v.col("ser_detail", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            v.row("ser_bar", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                ui.kit.button(mut v, "ser_back", "<- Back to Series", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CloseSeries)
+                let cnt_st = v.style(ui.Style { font: f_small(), color: .Some(c_muted()) })
+                let cnt_lbl = if a.loading_series_info {
+                    "Loading seasons & episodes..."
+                } else {
+                    "${info.seasons.len()} seasons · ${info.episodes.len()} episodes"
+                }
+                v.text("ser_cnt", cnt_lbl, cnt_st)
+            }
+
+            if !info.plot.is_empty() {
+                let plot_st = v.style(ui.Style { font: f_small(), color: .Some(c_muted()) })
+                v.text_box("ser_plot", info.plot, .Fill, .Hug, plot_st)
+            }
+
+            if !info.seasons.is_empty() {
+                v.row("season_tabs", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    for s_num in info.seasons {
+                        let kind: ui.kit.ButtonKind = if a.active_season == s_num { .Primary } else { .Secondary }
+                        ui.kit.button(mut v, "s_tab_${s_num}", "Season ${s_num}", ui.kit.ButtonStyle { kind, size: .Sm }, .Dark, .SelectSeason(s_num))
+                    }
+                }
+            }
+
+            v.scroll("ep_scroll", ui.Box { h: .Fill }) { mut v =>
+                v.col("ep_list", ui.Box { gap: 6.0 }) { mut v =>
+                    for i in 0..info.episodes.len() {
+                        let ep = info.episodes[i]
+                        if !info.seasons.is_empty() && ep.season != a.active_season { continue }
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(c_card())
+                            hover_bg: .Some(c_card_hover())
+                            border: .Some(c_border())
+                            border_w: 1.0
+                            radius: 10.0
+                            pad: ui.Insets.xy(14.0, 10.0)
+                        })
+                        v.row("ep_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0, style: row_st }) { mut v =>
+                            v.col("ep_meta", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                                let title_st = v.style(ui.Style { font: f_heading(), color: .Some(c_text()) })
+                                v.text("ep_t", "E${ep.episode_num} · ${ep.title}", title_st)
+                                if !ep.plot.is_empty() {
+                                    let p_st = v.style(ui.Style { font: f_small(), color: .Some(c_muted()) })
+                                    v.text_box("ep_p", ep.plot, .Fill, .Hug, p_st)
+                                }
+                            }
+                            let res = a.library.resume_position(ep.url)
+                            let (badge_lbl, badge_col) = if res >= 5.0 {
+                                ("Resume ${format_duration_mmss(res)}", ui.Color.from_rgb(0x10B981, 0.28))
+                            } else {
+                                ("Play", ui.Color.from_rgb(0xC82342, 0.28))
+                            }
+                            let b_st = v.style(ui.Style { bg: .Some(badge_col), radius: 6.0, pad: ui.Insets.xy(10.0, 4.0) })
+                            let bt_st = v.style(ui.Style { font: f_mono(), color: .Some(c_text()) })
+                            v.row("ep_b", ui.Box { w: .Hug, style: b_st }) { mut v =>
+                                v.text("ep_bt", badge_lbl, bt_st)
+                            }
+                            v.on_click(.PlayEpisode(i))
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if a.visible_series.is_empty() {
+        v.col("ser_empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+            let m_st = v.style(ui.Style { font: f_heading(), color: .Some(c_muted()) })
+            v.text("ser_empty_lbl", "No series found. Connect an Xtream Codes source with Series.", m_st)
+        }
+        return
+    }
+
+    let lim = std.num.min(a.visible_series.len(), PAGE_SIZE)
+    v.scroll("ser_scroll", ui.Box { h: .Fill }) { mut v =>
+        v.col("ser_list", ui.Box { gap: 6.0 }) { mut v =>
+            for i in 0..lim {
+                let s_idx = a.visible_series[i]
+                if s_idx >= a.series.len() { continue }
+                let s = a.series[s_idx]
+                let row_st = v.style(ui.Style {
+                    bg: .Some(c_card())
+                    hover_bg: .Some(c_card_hover())
+                    border: .Some(c_border())
+                    border_w: 1.0
+                    radius: 10.0
+                    pad: ui.Insets.xy(14.0, 10.0)
+                })
+                v.row("ser_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0, style: row_st }) { mut v =>
+                    v.col("ser_m", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.row("ser_nr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            let n_st = v.style(ui.Style { font: f_heading(), color: .Some(c_text()) })
+                            v.text("ser_n", s.name, n_st)
+                            let g_st = v.style(ui.Style { font: f_small(), color: .Some(c_muted()) })
+                            v.text("ser_g", s.group, g_st)
+                        }
+                        if !s.plot.is_empty() {
+                            let p_st = v.style(ui.Style { font: f_small(), color: .Some(c_muted()) })
+                            v.text_box("ser_pl", s.plot, .Fill, .Hug, p_st)
+                        }
+                    }
+                    let pill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x8B5CF6, 0.28)), radius: 6.0, pad: ui.Insets.xy(8.0, 3.0) })
+                    let pt = v.style(ui.Style { font: f_mono(), color: .Some(c_text()) })
+                    v.row("ser_tag", ui.Box { w: .Hug, style: pill }) { mut v =>
+                        let tag = if s.rating.is_empty() { "SERIES" } else { "★ ${s.rating}" }
+                        v.text("ser_tag_t", tag, pt)
+                    }
+                    v.on_click(.OpenSeries(i))
+                }
+            }
+        }
+    }
+}
+
+pub fn format_duration_mmss(secs: f64) -> str {
+    let total = if secs < 0.0 { 0i64 } else { secs.to_i64() }
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    let s = total % 60
+    let ms = if m < 10 { "0${m}" } else { "${m}" }
+    let ss = if s < 10 { "0${s}" } else { "${s}" }
+    if h > 0 { "${h}:${ms}:${ss}" } else { "${ms}:${ss}" }
 }

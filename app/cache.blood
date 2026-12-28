@@ -1,0 +1,404 @@
+/// Pure-Blood SQLite channel & EPG cache (`bsqlite`, zero external dylibs).
+/// Enables instant startup and flat-memory paged/filtered queries on 50k–200k channel playlists.
+namespace bloodtv
+
+pub const CACHE_STALE_SECS: i64 = 21_600 // 6 hours
+
+@derive(Eq, Show)
+pub struct CachedPlaylist {
+    pub title: str
+    pub channels: Vec<bloodtv.core.Channel>
+    pub epg_url: str
+    pub updated_unix: i64
+}
+
+/// Computes a deterministic SQLite cache key for a playlist source.
+pub fn playlist_cache_key(src: bloodtv.core.PlaylistSource) -> str {
+    playlist_cache_key_parts(src.location, src.username, src.is_xtream)
+}
+
+/// Computes a deterministic SQLite cache key from raw playlist source fields.
+pub fn playlist_cache_key_parts(location: str, username: str, is_xtream: bool) -> str {
+    let kind = if is_xtream { "xtream" } else { "m3u" }
+    "${kind}|${location.trim()}|${username.trim()}"
+}
+
+/// Persists a playlist's channels and metadata into SQLite atomically in a single transaction.
+pub fn save_playlist_cache(
+    db_path: str,
+    key: str,
+    title: str,
+    channels: [bloodtv.core.Channel],
+    epg_url: str,
+    updated_unix: i64,
+) -> bool needs { std.sys.Fs } {
+    let .Ok(db) = (try bsqlite.Database.open_rw(db_path)) else { return false }
+    defer db.close()
+    if !init_cache_schema(mut db) { return false }
+
+    if (try db.exec("BEGIN")) is .Err(_) { return false }
+
+    let del_p: Vec<bsqlite.OwnedVal> = [text_val(key)]
+    if (try db.exec_params("DELETE FROM channels WHERE playlist_key = ?", del_p.view_of())) is .Err(_) {
+        let _ = try db.exec("ROLLBACK")
+        return false
+    }
+
+    let ins_sql = "INSERT INTO channels (playlist_key, ord, id, name, url, grp, logo, tvg_name, user_agent, referrer, duration, is_vod) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    for i in 0..channels.len() {
+        let ch = channels[i]
+        let params: Vec<bsqlite.OwnedVal> = [
+            text_val(key)
+            bsqlite.OwnedVal.Int(i.to_i64())
+            text_val(ch.id)
+            text_val(ch.name)
+            text_val(ch.url)
+            text_val(ch.group)
+            text_val(ch.logo)
+            text_val(ch.tvg_name)
+            text_val(ch.user_agent)
+            text_val(ch.referrer)
+            bsqlite.OwnedVal.Int(ch.duration)
+            bsqlite.OwnedVal.Int(if ch.is_vod { 1 } else { 0 })
+        ]
+        if (try db.exec_params(ins_sql, params.view_of())) is .Err(_) {
+            let _ = try db.exec("ROLLBACK")
+            return false
+        }
+    }
+
+    let ok_m1 = set_meta(mut db, "pl_title:${key}", title)
+    let ok_m2 = set_meta(mut db, "pl_epg:${key}", epg_url)
+    let ok_m3 = set_meta(mut db, "pl_updated:${key}", "${updated_unix}")
+    if !ok_m1 || !ok_m2 || !ok_m3 {
+        let _ = try db.exec("ROLLBACK")
+        return false
+    }
+
+    (try db.exec("COMMIT")) is .Ok(_)
+}
+
+/// Loads a cached playlist and all its channels from SQLite, or returns `.None` on cache miss.
+pub fn load_playlist_cache(db_path: str, key: str) -> Option<CachedPlaylist> needs { std.sys.Fs } {
+    if !file_exists(db_path) { return .None }
+    let .Ok(db) = (try bsqlite.Database.open_rw(db_path)) else { return .None }
+    defer db.close()
+    if !init_cache_schema(mut db) { return .None }
+
+    let params: Vec<bsqlite.OwnedVal> = [text_val(key)]
+    let .Ok(rs) = (try db.query_params(
+        "SELECT id, name, url, grp, logo, tvg_name, user_agent, referrer, duration, is_vod FROM channels WHERE playlist_key = ? ORDER BY ord ASC",
+        params.view_of(),
+    )) else { return .None }
+
+    if rs.rows.is_empty() { return .None }
+    let channels: Vec<bloodtv.core.Channel> = []
+    for row in rs.rows {
+        channels.push(row_to_channel(row))
+    }
+
+    let title = get_meta(mut db, "pl_title:${key}") ?? "Cached Playlist"
+    let epg_url = get_meta(mut db, "pl_epg:${key}") ?? ""
+    let upd_s = get_meta(mut db, "pl_updated:${key}") ?? "0"
+    let updated_unix = (try std.num.parse_i64(upd_s)).ok() ?? 0
+
+    .Some(CachedPlaylist { title, channels, epg_url, updated_unix })
+}
+
+/// Queries a single page of channels directly from SQLite with optional group, VOD, and search filters.
+/// Keeps memory flat even on 50k–200k channel playlists.
+pub fn load_playlist_page(
+    db_path: str,
+    key: str,
+    group: str,
+    only_vod: bool,
+    search: str,
+    limit: i64,
+    offset: i64,
+) -> Vec<bloodtv.core.Channel> needs { std.sys.Fs } {
+    let out: Vec<bloodtv.core.Channel> = []
+    if !file_exists(db_path) || limit <= 0 || offset < 0 { return out }
+    let .Ok(db) = (try bsqlite.Database.open_rw(db_path)) else { return out }
+    defer db.close()
+    if !init_cache_schema(mut db) { return out }
+
+    let q = search.trim()
+    let has_group = !group.is_empty()
+    let has_search = !q.is_empty()
+
+    let sql = "SELECT id, name, url, grp, logo, tvg_name, user_agent, referrer, duration, is_vod FROM channels WHERE playlist_key = ?"
+    let params: Vec<bsqlite.OwnedVal> = [text_val(key)]
+
+    if only_vod {
+        sql = "${sql} AND is_vod = 1"
+    }
+    if has_group {
+        sql = "${sql} AND grp = ?"
+        params.push(text_val(group))
+    }
+    if has_search {
+        let pat = "%${q}%"
+        sql = "${sql} AND (name LIKE ? OR grp LIKE ?)"
+        params.push(text_val(pat))
+        params.push(text_val(pat))
+    }
+    sql = "${sql} ORDER BY ord ASC LIMIT ? OFFSET ?"
+    params.push(bsqlite.OwnedVal.Int(limit))
+    params.push(bsqlite.OwnedVal.Int(offset))
+
+    let .Ok(rs) = (try db.query_params(sql, params.view_of())) else { return out }
+    for row in rs.rows {
+        out.push(row_to_channel(row))
+    }
+    out
+}
+
+/// Computes distinct channel group counts directly in SQLite, preserving first-seen channel order.
+pub fn load_group_counts_cache(db_path: str, key: str) -> Vec<bloodtv.core.GroupCount> needs { std.sys.Fs } {
+    let out: Vec<bloodtv.core.GroupCount> = []
+    if !file_exists(db_path) { return out }
+    let .Ok(db) = (try bsqlite.Database.open_rw(db_path)) else { return out }
+    defer db.close()
+    if !init_cache_schema(mut db) { return out }
+
+    let params: Vec<bsqlite.OwnedVal> = [text_val(key)]
+    let .Ok(rs) = (try db.query_params(
+        "SELECT grp, COUNT(*) FROM channels WHERE playlist_key = ? GROUP BY grp ORDER BY MIN(ord) ASC",
+        params.view_of(),
+    )) else { return out }
+
+    for row in rs.rows {
+        if row.vals.len() >= 2 {
+            let name = val_to_str(row.vals[0])
+            let cnt = val_to_i64(row.vals[1])
+            let label = if name.is_empty() { "All Channels" } else { name }
+            if cnt > 0 {
+                out.push(bloodtv.core.GroupCount { name: label, count: cnt.to_u64() })
+            }
+        }
+    }
+    out
+}
+
+/// Deletes a cached playlist and its metadata from SQLite.
+pub fn delete_playlist_cache(db_path: str, key: str) -> bool needs { std.sys.Fs } {
+    if !file_exists(db_path) { return true }
+    let .Ok(db) = (try bsqlite.Database.open_rw(db_path)) else { return false }
+    defer db.close()
+    if !init_cache_schema(mut db) { return false }
+
+    if (try db.exec("BEGIN")) is .Err(_) { return false }
+    let p: Vec<bsqlite.OwnedVal> = [text_val(key)]
+    let _ = try db.exec_params("DELETE FROM channels WHERE playlist_key = ?", p.view_of())
+    let _ = del_meta(mut db, "pl_title:${key}")
+    let _ = del_meta(mut db, "pl_epg:${key}")
+    let _ = del_meta(mut db, "pl_updated:${key}")
+    (try db.exec("COMMIT")) is .Ok(_)
+}
+
+/// Persists non-expired EPG programmes (`stop > min_stop_unix`) into SQLite atomically.
+pub fn save_epg_cache(
+    db_path: str,
+    epg_key: str,
+    epg: bloodtv.core.Epg,
+    min_stop_unix: i64,
+    updated_unix: i64,
+) -> bool needs { std.sys.Fs } {
+    let .Ok(db) = (try bsqlite.Database.open_rw(db_path)) else { return false }
+    defer db.close()
+    if !init_cache_schema(mut db) { return false }
+
+    if (try db.exec("BEGIN")) is .Err(_) { return false }
+
+    let del_p: Vec<bsqlite.OwnedVal> = [text_val(epg_key)]
+    if (try db.exec_params("DELETE FROM epg_programs WHERE epg_key = ?", del_p.view_of())) is .Err(_) {
+        let _ = try db.exec("ROLLBACK")
+        return false
+    }
+
+    let ins_sql = "INSERT INTO epg_programs (epg_key, channel_id, start_unix, stop_unix, title, desc) VALUES (?, ?, ?, ?, ?, ?)"
+    let progs = epg.all_programs()
+    for p in progs {
+        if p.stop <= min_stop_unix { continue }
+        let params: Vec<bsqlite.OwnedVal> = [
+            text_val(epg_key)
+            text_val(p.channel_id)
+            bsqlite.OwnedVal.Int(p.start)
+            bsqlite.OwnedVal.Int(p.stop)
+            text_val(p.title)
+            text_val(p.desc)
+        ]
+        if (try db.exec_params(ins_sql, params.view_of())) is .Err(_) {
+            let _ = try db.exec("ROLLBACK")
+            return false
+        }
+    }
+
+    if !set_meta(mut db, "epg_updated:${epg_key}", "${updated_unix}") {
+        let _ = try db.exec("ROLLBACK")
+        return false
+    }
+    (try db.exec("COMMIT")) is .Ok(_)
+}
+
+/// Loads non-expired EPG programmes (`stop_unix > min_stop_unix`) from SQLite into an `Epg` index.
+/// Returns `(Epg, updated_unix)` on hit, or `.None` on miss/empty.
+pub fn load_epg_cache(
+    db_path: str,
+    epg_key: str,
+    min_stop_unix: i64,
+) -> Option<(bloodtv.core.Epg, i64)> needs { std.sys.Fs } {
+    if !file_exists(db_path) { return .None }
+    let .Ok(db) = (try bsqlite.Database.open_rw(db_path)) else { return .None }
+    defer db.close()
+    if !init_cache_schema(mut db) { return .None }
+
+    let params: Vec<bsqlite.OwnedVal> = [text_val(epg_key), bsqlite.OwnedVal.Int(min_stop_unix)]
+    let .Ok(rs) = (try db.query_params(
+        "SELECT channel_id, start_unix, stop_unix, title, desc FROM epg_programs WHERE epg_key = ? AND stop_unix > ? ORDER BY channel_id ASC, start_unix ASC",
+        params.view_of(),
+    )) else { return .None }
+
+    if rs.rows.is_empty() { return .None }
+    let progs: Vec<bloodtv.core.Program> = []
+    for row in rs.rows {
+        progs.push(row_to_program(row))
+    }
+    let upd_s = get_meta(mut db, "epg_updated:${epg_key}") ?? "0"
+    let updated_unix = (try std.num.parse_i64(upd_s)).ok() ?? 0
+    .Some((bloodtv.core.Epg.from_programs(progs.view_of()), updated_unix))
+}
+
+/// Queries EPG programmes for one channel overlapping `[window_start, window_end)` directly via SQLite index.
+pub fn query_epg_window_cache(
+    db_path: str,
+    epg_key: str,
+    channel_id: str,
+    window_start: i64,
+    window_end: i64,
+) -> Vec<bloodtv.core.Program> needs { std.sys.Fs } {
+    let out: Vec<bloodtv.core.Program> = []
+    if !file_exists(db_path) || window_end <= window_start { return out }
+    let .Ok(db) = (try bsqlite.Database.open_rw(db_path)) else { return out }
+    defer db.close()
+    if !init_cache_schema(mut db) { return out }
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        text_val(epg_key)
+        text_val(ascii_lower_str(channel_id.trim().clone()))
+        bsqlite.OwnedVal.Int(window_start)
+        bsqlite.OwnedVal.Int(window_end)
+    ]
+    let .Ok(rs) = (try db.query_params(
+        "SELECT channel_id, start_unix, stop_unix, title, desc FROM epg_programs WHERE epg_key = ? AND channel_id = ? AND stop_unix > ? AND start_unix < ? ORDER BY start_unix ASC",
+        params.view_of(),
+    )) else { return out }
+
+    for row in rs.rows {
+        out.push(row_to_program(row))
+    }
+    out
+}
+
+priv fn init_cache_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let stmts: Vec<str> = [
+        "CREATE TABLE IF NOT EXISTS cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS channels (playlist_key TEXT NOT NULL, ord INTEGER NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL, grp TEXT NOT NULL, logo TEXT NOT NULL, tvg_name TEXT NOT NULL, user_agent TEXT NOT NULL, referrer TEXT NOT NULL, duration INTEGER NOT NULL, is_vod INTEGER NOT NULL, PRIMARY KEY (playlist_key, ord))"
+        "CREATE INDEX IF NOT EXISTS idx_channels_group ON channels(playlist_key, grp, ord)"
+        "CREATE INDEX IF NOT EXISTS idx_channels_vod ON channels(playlist_key, is_vod, ord)"
+        "CREATE TABLE IF NOT EXISTS epg_programs (epg_key TEXT NOT NULL, channel_id TEXT NOT NULL, start_unix INTEGER NOT NULL, stop_unix INTEGER NOT NULL, title TEXT NOT NULL, desc TEXT NOT NULL)"
+        "CREATE INDEX IF NOT EXISTS idx_epg_ch_time ON epg_programs(epg_key, channel_id, start_unix, stop_unix)"
+    ]
+    for s in stmts {
+        if (try db.exec(s)) is .Err(_) { return false }
+    }
+    true
+}
+
+priv fn set_meta(mut db: bsqlite.Database, key: str, value: str) -> bool needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [text_val(key), text_val(value)]
+    (try db.exec_params("INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?, ?)", p.view_of())) is .Ok(_)
+}
+
+priv fn get_meta(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [text_val(key)]
+    let .Ok(rs) = (try db.query_params("SELECT value FROM cache_meta WHERE key = ?", p.view_of())) else { return .None }
+    if rs.rows.is_empty() || rs.rows[0].vals.is_empty() { return .None }
+    .Some(val_to_str(rs.rows[0].vals[0]))
+}
+
+priv fn del_meta(mut db: bsqlite.Database, key: str) -> bool needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [text_val(key)]
+    (try db.exec_params("DELETE FROM cache_meta WHERE key = ?", p.view_of())) is .Ok(_)
+}
+
+priv fn row_to_channel(row: bsqlite.OutRow) -> bloodtv.core.Channel {
+    let n = row.vals.len()
+    bloodtv.core.Channel {
+        id: if n > 0 { val_to_str(row.vals[0]) } else { "" }
+        name: if n > 1 { val_to_str(row.vals[1]) } else { "" }
+        url: if n > 2 { val_to_str(row.vals[2]) } else { "" }
+        group: if n > 3 { val_to_str(row.vals[3]) } else { "All Channels" }
+        logo: if n > 4 { val_to_str(row.vals[4]) } else { "" }
+        tvg_name: if n > 5 { val_to_str(row.vals[5]) } else { "" }
+        user_agent: if n > 6 { val_to_str(row.vals[6]) } else { "" }
+        referrer: if n > 7 { val_to_str(row.vals[7]) } else { "" }
+        duration: if n > 8 { val_to_i64(row.vals[8]) } else { -1 }
+        is_vod: if n > 9 { val_to_i64(row.vals[9]) != 0 } else { false }
+    }
+}
+
+priv fn row_to_program(row: bsqlite.OutRow) -> bloodtv.core.Program {
+    let n = row.vals.len()
+    bloodtv.core.Program {
+        channel_id: if n > 0 { val_to_str(row.vals[0]) } else { "" }
+        start: if n > 1 { val_to_i64(row.vals[1]) } else { 0 }
+        stop: if n > 2 { val_to_i64(row.vals[2]) } else { 0 }
+        title: if n > 3 { val_to_str(row.vals[3]) } else { "" }
+        desc: if n > 4 { val_to_str(row.vals[4]) } else { "" }
+    }
+}
+
+priv fn text_val(s: str) -> bsqlite.OwnedVal {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for b in raw { out.push(b) }
+    bsqlite.OwnedVal.Text(out)
+}
+
+priv fn val_to_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bytes) => (try std.text.from_utf8_slice(bytes.view_of())).ok() ?? ""
+        .Int(n) => "${n}"
+        .Real(f) => "${f}"
+        _ => ""
+    }
+}
+
+priv fn val_to_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n
+        .Text(bytes) => {
+            let s = (try std.text.from_utf8_slice(bytes.view_of())).ok() ?? ""
+            (try std.num.parse_i64(s)).ok() ?? 0
+        }
+        _ => 0
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? s.clone()
+}

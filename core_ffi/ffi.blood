@@ -38,6 +38,21 @@ pub struct FilterRequest {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct SeriesListRequest {
+    pub series_cats_json: str = ""
+    pub series_json: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SeriesInfoRequest {
+    pub server: str = ""
+    pub username: str = ""
+    pub password: str = ""
+    pub series_id: str = ""
+    pub info_json: str = ""
+}
+
+@derive(Eq, Show, std.Json)
 pub struct EpgEntry {
     pub channel_id: str
     pub now_next: bloodtv.core.NowNext
@@ -52,7 +67,7 @@ pub struct EpgResponse {
 
 // Pure Blood helpers (directly unit-tested and covered by LLVM PGO).
 
-pub fn version_str() -> str { "0.4.0" }
+pub fn version_str() -> str { "0.5.0" }
 
 pub fn sample_channels_json() -> str {
     let channels = bloodtv.core.sample_channels()
@@ -133,6 +148,35 @@ pub fn parse_xmltv_json_str(xml_bytes: [u8], channel_ids_json: str, now_unix: i6
         }
     }
     std.json.encode(EpgResponse { total_programs: epg.total_programs, entries })
+}
+
+pub fn parse_xtream_series_json_str(req_json: str) -> str {
+    let .Ok(req) = (try std.json.decode<SeriesListRequest>(req_json)) else {
+        return "[]"
+    }
+    let cats = bloodtv.core.parse_xtream_categories(req.series_cats_json)
+    let items = bloodtv.core.parse_xtream_series(req.series_json, cats)
+    std.json.encode(items)
+}
+
+pub fn parse_xtream_series_info_json_str(req_json: str) -> str {
+    let .Ok(req) = (try std.json.decode<SeriesInfoRequest>(req_json)) else {
+        return std.json.encode(bloodtv.core.SeriesInfo {})
+    }
+    let cfg = bloodtv.core.XtreamConfig {
+        server: req.server
+        username: req.username
+        password: req.password
+    }
+    let info = bloodtv.core.parse_xtream_series_info(cfg, req.series_id, req.info_json)
+    std.json.encode(info)
+}
+
+pub fn parse_backup_json_str(raw: str) -> str {
+    match bloodtv.core.parse_backup_json(raw) {
+        .Some(b) => std.json.encode(b)
+        .None => ""
+    }
 }
 
 priv fn bytes_to_str(raw: [u8]) -> str {
@@ -222,4 +266,22 @@ pub fn bloodtv_parse_xmltv_json(
             alloc_c_string(parse_xmltv_json_str(xml_bytes, ids_text, now_unix, window_secs), mut out_len)
         }
     }
+}
+
+@export("bloodtv_parse_xtream_series_json")
+pub fn bloodtv_parse_xtream_series_json(req_json: [u8], mut out_len: u64) -> std.ffi.MutPtr<u8> {
+    let text = bytes_to_str(req_json)
+    provide { CMem } { provide { std.Unsafe } { alloc_c_string(parse_xtream_series_json_str(text), mut out_len) } }
+}
+
+@export("bloodtv_parse_xtream_series_info_json")
+pub fn bloodtv_parse_xtream_series_info_json(req_json: [u8], mut out_len: u64) -> std.ffi.MutPtr<u8> {
+    let text = bytes_to_str(req_json)
+    provide { CMem } { provide { std.Unsafe } { alloc_c_string(parse_xtream_series_info_json_str(text), mut out_len) } }
+}
+
+@export("bloodtv_parse_backup_json")
+pub fn bloodtv_parse_backup_json(raw: [u8], mut out_len: u64) -> std.ffi.MutPtr<u8> {
+    let text = bytes_to_str(raw)
+    provide { CMem } { provide { std.Unsafe } { alloc_c_string(parse_backup_json_str(text), mut out_len) } }
 }

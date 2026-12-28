@@ -44,6 +44,70 @@ pub fn XtreamConfig.vod_stream_url(cfg: XtreamConfig, stream_id: str, ext: str) 
     "${cfg.base_url()}/movie/${cfg.username}/${cfg.password}/${stream_id}.${use_ext}"
 }
 
+/// Builds a Series episode playback URL with the provider's container extension (defaults to `mp4`).
+pub fn XtreamConfig.series_stream_url(cfg: XtreamConfig, episode_id: str, ext: str) -> str {
+    let clean_ext = ext.trim()
+    let use_ext = if clean_ext.is_empty() { "mp4" } else { clean_ext }
+    "${cfg.base_url()}/series/${cfg.username}/${cfg.password}/${episode_id}.${use_ext}"
+}
+
+/// Builds a `get_series_info` endpoint URL for a specific series ID.
+pub fn XtreamConfig.series_info_url(cfg: XtreamConfig, series_id: str) -> str {
+    "${cfg.api_url("get_series_info")}&series_id=${series_id}"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SeriesItem {
+    pub series_id: str
+    pub name: str
+    pub group: str = "Series"
+    pub cover: str = ""
+    pub plot: str = ""
+    pub rating: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Episode {
+    pub id: str
+    pub season: u64 = 1
+    pub episode_num: u64 = 1
+    pub title: str
+    pub url: str
+    pub cover: str = ""
+    pub plot: str = ""
+    pub duration_secs: i64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SeriesInfo {
+    pub series_id: str = ""
+    pub name: str = ""
+    pub plot: str = ""
+    pub cover: str = ""
+    pub seasons: Vec<u64> = []
+    pub episodes: Vec<Episode> = []
+}
+
+/// Converts a series `Episode` into a playable VOD `Channel`.
+pub fn Episode.to_channel(ep: Episode, series_name: str) -> Channel {
+    let s_pad = if ep.season < 10 { "0${ep.season}" } else { "${ep.season}" }
+    let e_pad = if ep.episode_num < 10 { "0${ep.episode_num}" } else { "${ep.episode_num}" }
+    let label = if ep.title.is_empty() {
+        "${series_name} · S${s_pad}E${e_pad}"
+    } else {
+        "${series_name} · S${s_pad}E${e_pad} — ${ep.title}"
+    }
+    Channel {
+        id: "ep.${ep.id}"
+        name: label
+        url: ep.url.clone()
+        group: "Series · ${series_name}"
+        logo: ep.cover.clone()
+        duration: ep.duration_secs
+        is_vod: true
+    }
+}
+
 /// Decodes `get_live_categories` or `get_vod_categories` JSON into a `category_id -> category_name` map.
 pub fn parse_xtream_categories(raw: str) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
@@ -118,6 +182,118 @@ pub fn parse_xtream_vod(cfg: XtreamConfig, raw: str, cats: Map<str, str>) -> Vec
         })
     }
     out
+}
+
+/// Decodes `get_series` JSON into `Vec<SeriesItem>`.
+pub fn parse_xtream_series(raw: str, cats: Map<str, str>) -> Vec<SeriesItem> {
+    let out: Vec<SeriesItem> = []
+    let .Ok(val) = (try std.json.decode<std.json.Value>(raw)) else { return out }
+    let .List { items } = val else { return out }
+    for i in 0..items.len() {
+        let item = items[i]
+        let sid = json_field_str(item, "series_id")
+        if sid.is_empty() { continue }
+        let name = json_field_str(item, "name")
+        let s_name = if name.is_empty() { "Series ${sid}" } else { name }
+        let cat_id = json_field_str(item, "category_id")
+        let group = match cats.get_cloned(cat_id) {
+            .Some(g) => g
+            .None => "Series"
+        }
+        out.push(SeriesItem {
+            series_id: sid
+            name: s_name
+            group: group
+            cover: json_field_str(item, "cover")
+            plot: json_field_str(item, "plot")
+            rating: json_field_str(item, "rating")
+        })
+    }
+    out
+}
+
+/// Decodes `get_series_info` JSON into `SeriesInfo` with sorted seasons and episodes.
+pub fn parse_xtream_series_info(cfg: XtreamConfig, series_id: str, raw: str) -> SeriesInfo {
+    let info = SeriesInfo { series_id: series_id.clone() }
+    let .Ok(val) = (try std.json.decode<std.json.Value>(raw)) else { return info }
+    if json_field_val(val, "info") is .Some(info_obj) {
+        info.name = json_field_str(info_obj, "name")
+        info.plot = json_field_str(info_obj, "plot")
+        info.cover = json_field_str(info_obj, "cover")
+    }
+    if json_field_val(val, "episodes") is .Some(eps_val) {
+        if eps_val is .Object { keys, values } {
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n {
+                let season_num = (try std.num.parse_u64(keys[i].trim().clone())).ok() ?? 1
+                let .List { items } = values[i] else { continue }
+                let added_season = false
+                for j in 0..items.len() {
+                    let ep_obj = items[j]
+                    let ep_id = json_field_str(ep_obj, "id")
+                    if ep_id.is_empty() { continue }
+                    let ep_num_s = json_field_str(ep_obj, "episode_num")
+                    let ep_num = (try std.num.parse_u64(ep_num_s)).ok() ?? (j + 1)
+                    let title = json_field_str(ep_obj, "title")
+                    let ext = json_field_str(ep_obj, "container_extension")
+                    let ep_cover = ""
+                    let ep_plot = ""
+                    let ep_dur: i64 = 0
+                    if json_field_val(ep_obj, "info") is .Some(ep_info) {
+                        ep_cover = json_field_str(ep_info, "movie_image")
+                        ep_plot = json_field_str(ep_info, "plot")
+                        let dur_s = json_field_str(ep_info, "duration_secs")
+                        ep_dur = (try std.num.parse_i64(dur_s)).ok() ?? 0
+                    }
+                    if ep_cover.is_empty() { ep_cover = info.cover.clone() }
+                    info.episodes.push(Episode {
+                        id: ep_id.clone()
+                        season: season_num
+                        episode_num: ep_num
+                        title: if title.is_empty() { "Episode ${ep_num}" } else { title }
+                        url: cfg.series_stream_url(ep_id, ext)
+                        cover: ep_cover
+                        plot: ep_plot
+                        duration_secs: ep_dur
+                    })
+                    added_season = true
+                }
+                if added_season && !info.seasons.contains(season_num) {
+                    info.seasons.push(season_num)
+                }
+            }
+        }
+    }
+    // Sort seasons ascending
+    for i in 1..info.seasons.len() {
+        let j = i
+        while j > 0 && info.seasons[j] < info.seasons[j - 1] {
+            let tmp = info.seasons[j]
+            info.seasons[j] = info.seasons[j - 1]
+            info.seasons[j - 1] = tmp
+            j -= 1
+        }
+    }
+    // Sort episodes by (season, episode_num)
+    for i in 1..info.episodes.len() {
+        let j = i
+        while j > 0 && (info.episodes[j].season < info.episodes[j - 1].season || (info.episodes[j].season == info.episodes[j - 1].season && info.episodes[j].episode_num < info.episodes[j - 1].episode_num)) {
+            let tmp = info.episodes[j].clone()
+            info.episodes[j] = info.episodes[j - 1].clone()
+            info.episodes[j - 1] = tmp
+            j -= 1
+        }
+    }
+    info
+}
+
+priv fn json_field_val(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = val else { return .None }
+    let n = std.num.min(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == key { return .Some(values[i].clone()) }
+    }
+    .None
 }
 
 priv fn json_field_str(val: std.json.Value, key: str) -> str {

@@ -9,6 +9,37 @@ pub enum NetError {
     HttpStatus(u16)
     TooLarge
     Cancelled
+    Transport(u64)
+}
+
+pub fn map_os_error(code: u64) -> NetError {
+    if code == TIMED_OUT_CODE {
+        .TimedOut
+    } else if code == 0 || code == NOT_CONNECTED_CODE {
+        .Offline
+    } else {
+        .Transport(code)
+    }
+}
+
+pub fn NetError.describe(e: NetError) -> str {
+    match e {
+        .BadUrl => "Invalid URL"
+        .Offline => "No internet connection"
+        .TimedOut => "Request timed out"
+        .HttpStatus(code) => "HTTP ${code}"
+        .TooLarge => "Response too large"
+        .Cancelled => "Cancelled"
+        .Transport(code) => match code {
+            1003 => "Host not found (NSURLError -1003)"
+            1004 => "Could not connect to server (NSURLError -1004)"
+            1005 => "Connection lost (NSURLError -1005)"
+            1022 => "Blocked by App Transport Security (NSURLError -1022)"
+            1200 => "TLS/SSL connection failed (NSURLError -1200)"
+            1202 => "Untrusted TLS certificate (NSURLError -1202)"
+            _ => "Network error (NSURLError -${code})"
+        }
+    }
 }
 
 pub struct FetchReply {
@@ -71,6 +102,7 @@ pub bundle Native = { Net, mackit.base.Cf, mackit.base.Runtime }
 /// [24] completed flag (u64, 0 = running, 1 = done)
 priv const EAR_BYTES: u64 = 32
 priv const TIMED_OUT_CODE: u64 = 1001
+priv const NOT_CONNECTED_CODE: u64 = 1009
 
 priv fn ear_class() -> mackit.base.Ref needs { Net, mackit.base.Runtime } {
     mackit.base.class(c"BloodTvNetEar", mackit.base.Runtime.c_object()) { made =>
@@ -202,9 +234,9 @@ pub fn fetch_url(url: str, opts: RequestOpts, keep_going: () -> bool) -> FetchRe
     Net.unlock(lk)
 
     let .Some(resp) = Net.response_of(task) else {
-        fail if err == TIMED_OUT_CODE { NetError.TimedOut } else { NetError.Offline }
+        fail map_os_error(err)
     }
-    if err != 0 { fail if err == TIMED_OUT_CODE { NetError.TimedOut } else { NetError.Offline } }
+    if err != 0 { fail map_os_error(err) }
 
     let st = Net.status(resp)
     if st < 200 || st > 299 { fail .HttpStatus(st.to_u16()) }
@@ -295,7 +327,7 @@ pub fn stream_url(
             if abort_status != 0 { fail .HttpStatus(abort_status) }
             if aborted { return }
             if err != 0 && keep_going() {
-                fail if err == TIMED_OUT_CODE { NetError.TimedOut } else { NetError.Offline }
+                fail map_os_error(err)
             }
             return
         }

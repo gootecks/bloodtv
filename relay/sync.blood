@@ -1,0 +1,183 @@
+/// Ephemeral LAN HTTP sync server for transferring BloodTV playlists/favorites/EPG from Mac to Android TV.
+/// Binds to `0.0.0.0:<ephemeral_port>` with a short random pairing code and shuts down as soon as the dialog closes.
+namespace bloodtv.relay
+
+priv const CODE_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+pub linear struct SyncServer {
+    pub host: str
+    pub port: u16
+    pub code: str
+    priv payload_json: str
+    priv stopping: Shared<Atomic<bool>>
+}
+
+/// Detects the primary non-loopback LAN IPv4 address (e.g. `192.168.1.42`), falling back to `127.0.0.1`.
+pub fn detect_lan_ipv4() -> str needs { std.sys.Net } {
+    let .Ok(addrs) = (try std.sys.Net.local_addrs()) else { return "127.0.0.1" }
+    let fallback = "127.0.0.1"
+    for ip in addrs {
+        let s = format_ipv4(ip)
+        if s == "127.0.0.1" || s.starts_with("127.") || s.starts_with("169.254.") {
+            continue
+        }
+        // Prefer RFC1918 private LAN addresses (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
+        if s.starts_with("192.168.") || s.starts_with("10.") || s.starts_with("172.") {
+            return s
+        }
+        if fallback == "127.0.0.1" { fallback = s }
+    }
+    fallback
+}
+
+priv fn format_ipv4(ip: std.sys.Ipv4Addr) -> str {
+    let a = (ip.addr >> 24) & 0xFF
+    let b = (ip.addr >> 16) & 0xFF
+    let c = (ip.addr >> 8) & 0xFF
+    let d = ip.addr & 0xFF
+    "${a}.${b}.${c}.${d}"
+}
+
+/// Opens an ephemeral LAN sync HTTP server serving `payload_json` under `/<code>` and `/sync/<code>`.
+pub fn SyncServer.open(payload_json: str) -> (SyncServer, std.os.Fd) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    SyncServer.open_with_stop(payload_json, Shared.new_atomic(false))?
+}
+
+/// Opens an ephemeral LAN sync HTTP server controlled by a caller-supplied stop flag.
+pub fn SyncServer.open_with_stop(payload_json: str, move stopping: Shared<Atomic<bool>>) -> (SyncServer, std.os.Fd) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let code = match (try random_pairing_code()) {
+        .Ok(c) => c
+        .Err(why) => { Shared.release_atomic(move stopping); fail why }
+    }
+    let listener = match (try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0), std.sys.ListenOptions {})) {
+        .Ok(l) => l
+        .Err(why) => { Shared.release_atomic(move stopping); fail why }
+    }
+    let port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p
+        .Err(why) => {
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_atomic(move stopping)
+            fail why
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let host = detect_lan_ipv4()
+    let srv = SyncServer {
+        host
+        port
+        code
+        payload_json: payload_json.clone()
+        stopping: move stopping
+    }
+    (srv, listener)
+}
+
+/// Short URL for QR code scanning or typing on an Android TV remote (`http://<lan-ip>:<port>/<CODE>`).
+pub fn SyncServer.sync_url(s: SyncServer) -> str {
+    "http://${s.host}:${s.port}/${s.code}"
+}
+
+pub fn SyncServer.share(s: SyncServer) -> SyncServer {
+    SyncServer {
+        host: s.host.clone()
+        port: s.port
+        code: s.code.clone()
+        payload_json: s.payload_json.clone()
+        stopping: s.stopping.share()
+    }
+}
+
+pub fn SyncServer.stop(s: SyncServer) {
+    s.stopping.with { st => st.store(true, .Release) }
+}
+
+pub fn SyncServer.is_stopping(s: SyncServer) -> bool {
+    s.stopping.with { st => st.load(.Acquire) }
+}
+
+pub fn SyncServer.release(move s: SyncServer) {
+    let SyncServer { stopping, .. } = move s
+    Shared.release_atomic(move stopping)
+}
+
+/// Serves incoming LAN sync requests until `stop()` is called.
+pub fn SyncServer.serve(s: SyncServer, listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if s.is_stopping() { break }
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(client) => {
+                let _ = try std.sys.Net.set_nonblocking(client, false)
+                handle_sync_client(s, client)
+                std.sys.Net.close_quiet(move client)
+            }
+            .Err(_) => std.time.sleep(std.time.millis(15))
+        }
+    }
+}
+
+priv fn handle_sync_client(s: SyncServer, client: std.os.Fd) needs { std.sys.Net } {
+    let req = std.bytes.Bytes.with_capacity(512)
+    let n = (try std.sys.Net.recv_upto(client, mut req, 4096)).ok() ?? 0
+    if n == 0 { return }
+    let text = req.to_str() ?? ""
+    let first_line = text.lines()[0].trim()
+    let parts = first_line.split(" ")
+    if parts.len() < 2 {
+        send_sync_resp(client, "400 Bad Request", "text/plain", "Bad Request")
+        return
+    }
+    let method = parts[0]
+    let path = parts[1]
+    if method != "GET" && method != "HEAD" {
+        send_sync_resp(client, "405 Method Not Allowed", "text/plain", "Method Not Allowed")
+        return
+    }
+
+    let expected1 = "/${s.code}"
+    let expected2 = "/SYNC/${s.code}"
+    let up_path = ascii_upper_str(path)
+    if up_path == expected1 || up_path == expected2 {
+        let body = if method == "HEAD" { "" } else { s.payload_json.clone() }
+        send_sync_resp_len(client, "200 OK", "application/json; charset=utf-8", body, s.payload_json.len())
+        return
+    }
+    if path == "/" {
+        let html = "<!doctype html><html><body style=\"font-family:sans-serif;background:#0d0d10;color:#f4f4f6;padding:32px\"><h2>BloodTV LAN Sync</h2><p>Pairing Code: <b>${s.code}</b></p><p><a style=\"color:#c82342\" href=\"/${s.code}\">Download Backup JSON</a></p></body></html>"
+        let body = if method == "HEAD" { "" } else { html.clone() }
+        send_sync_resp_len(client, "200 OK", "text/html; charset=utf-8", body, html.len())
+        return
+    }
+    send_sync_resp(client, "404 Not Found", "text/plain", "Not Found")
+}
+
+priv fn send_sync_resp(client: std.os.Fd, status: str, content_type: str, body: str) needs { std.sys.Net } {
+    send_sync_resp_len(client, status, content_type, body, body.len())
+}
+
+priv fn send_sync_resp_len(client: std.os.Fd, status: str, content_type: str, body: str, content_len: u64) needs { std.sys.Net } {
+    let hdr = "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${content_len}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+    let _ = try std.sys.Net.send(client, std.bytes.of_str(hdr))
+    if !body.is_empty() {
+        let _ = try std.sys.Net.send(client, std.bytes.of_str(body))
+    }
+}
+
+priv fn random_pairing_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let buf = std.sys.Random.bytes(6)?
+    let alpha = std.bytes.of_str(CODE_ALPHABET)
+    let out: Vec<u8> = []
+    for b in buf {
+        out.push(alpha[b.to_u64() % alpha.len()])
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? "SYNC01"
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for b in raw {
+        if b >= 'a' && b <= 'z' { out.push(b - 32) } else { out.push(b) }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? s.clone()
+}

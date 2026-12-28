@@ -1,12 +1,15 @@
-/// Native macOS NSOpenPanel for picking a local `.m3u` or `.m3u8` IPTV playlist file.
+/// Native macOS NSOpenPanel & NSSavePanel helpers for playlists and JSON backups.
 namespace bloodtv.window
 
 @target(os: "macos")
 pub shareable extern service Panels {
     @objc_class("NSOpenPanel") priv fn c_open() -> mackit.base.Ref
+    @objc_class("NSSavePanel") priv fn c_save() -> mackit.base.Ref
     @objc("openPanel") priv fn open(c: mackit.base.Ref) -> Option<mackit.base.Ref>
+    @objc("savePanel") priv fn save(c: mackit.base.Ref) -> Option<mackit.base.Ref>
     @objc("setMessage:") priv fn set_message(panel: mackit.base.Ref, msg: mackit.base.Ref)
     @objc("setPrompt:") priv fn set_prompt(panel: mackit.base.Ref, label: mackit.base.Ref)
+    @objc("setNameFieldStringValue:") priv fn set_name_field(panel: mackit.base.Ref, name: mackit.base.Ref)
     @objc("runModal") priv fn run_modal(panel: mackit.base.Ref) -> i64
     @objc("URL") priv fn chosen_url(panel: mackit.base.Ref) -> Option<mackit.base.Ref>
     @objc("path") priv fn url_path(url: mackit.base.Ref) -> Option<mackit.base.Ref>
@@ -21,6 +24,29 @@ pub fn ask_playlist_file() -> Option<str> needs { mackit.base.Cf, Panels } {
     let panel = Panels.open(Panels.c_open())?
     Panels.set_message(panel, mackit.base.pooled("Choose an M3U or M3U8 IPTV playlist file"))
     Panels.set_prompt(panel, mackit.base.pooled("Open Playlist"))
+    if Panels.run_modal(panel) != MODAL_OK { return .None }
+    Panels.url_path(Panels.chosen_url(panel)?)?.text()
+}
+
+/// Prompts the user to choose a destination path for exporting a BloodTV JSON backup.
+pub fn ask_export_backup_file() -> Option<str> needs { mackit.base.Cf, Panels } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    let panel = Panels.save(Panels.c_save())?
+    Panels.set_message(panel, mackit.base.pooled("Export BloodTV playlists, favorites & EPG as JSON backup"))
+    Panels.set_prompt(panel, mackit.base.pooled("Export Backup"))
+    Panels.set_name_field(panel, mackit.base.pooled("bloodtv-backup.json"))
+    if Panels.run_modal(panel) != MODAL_OK { return .None }
+    Panels.url_path(Panels.chosen_url(panel)?)?.text()
+}
+
+/// Prompts the user to choose a BloodTV JSON backup file to import.
+pub fn ask_import_backup_file() -> Option<str> needs { mackit.base.Cf, Panels } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    let panel = Panels.open(Panels.c_open())?
+    Panels.set_message(panel, mackit.base.pooled("Choose a BloodTV JSON backup file to import"))
+    Panels.set_prompt(panel, mackit.base.pooled("Import Backup"))
     if Panels.run_modal(panel) != MODAL_OK { return .None }
     Panels.url_path(Panels.chosen_url(panel)?)?.text()
 }

@@ -1,0 +1,64 @@
+/// Release metadata for in-app updates: version comparison and GitHub "latest release" parsing.
+namespace bloodtv.core
+
+pub const MAC_ASSET_SUFFIX: str = "-macos-arm64.zip"
+
+/// A published release. `zip_url` is empty when the release has no macOS build attached.
+@derive(Eq, Show)
+pub struct UpdateInfo {
+    pub version: str
+    pub page_url: str = ""
+    pub zip_url: str = ""
+    /// Lowercase hex SHA-256 of the zip, or empty when GitHub reported none.
+    pub sha256: str = ""
+}
+
+/// Parses `X.Y.Z` with an optional leading `v`. Anything else (including pre-releases) is `.None`.
+pub fn parse_version(raw: str) -> Option<(u64, u64, u64)> {
+    let t = raw.trim()
+    let bare = if t.starts_with("v") { t[1..t.len()].clone() } else { t.clone() }
+    let parts = bare.split(".")
+    if parts.len() != 3 { return .None }
+    let nums: Vec<u64> = []
+    for p in parts {
+        let parsed: Option<u64> = try std.num.parse_u64(p)
+        let .Some(n) = parsed else { return .None }
+        nums.push(n)
+    }
+    .Some((nums[0], nums[1], nums[2]))
+}
+
+/// True when `candidate` is a strictly higher version than `current`. Unparseable versions are never newer.
+pub fn is_newer_version(candidate: str, current: str) -> bool {
+    let .Some((a1, a2, a3)) = parse_version(candidate) else { return false }
+    let .Some((b1, b2, b3)) = parse_version(current) else { return false }
+    if a1 != b1 { return a1 > b1 }
+    if a2 != b2 { return a2 > b2 }
+    a3 > b3
+}
+
+/// Parses GitHub's `/releases/latest` response.
+pub fn parse_release_json(raw: str) -> Option<UpdateInfo> {
+    let .Ok(val) = (try std.json.decode<std.json.Value>(raw)) else { return .None }
+    let tag = json_field_str(val, "tag_name")
+    if parse_version(tag) is .None { return .None }
+    let info = UpdateInfo {
+        version: if tag.starts_with("v") { tag[1..tag.len()].clone() } else { tag.clone() }
+        page_url: json_field_str(val, "html_url")
+    }
+    if json_field_val(val, "assets") is .Some(assets) {
+        if assets is .List { items } {
+            for i in 0..items.len() {
+                let item = items[i]
+                if json_field_str(item, "name").ends_with(MAC_ASSET_SUFFIX) {
+                    info.zip_url = json_field_str(item, "browser_download_url")
+                    let digest = json_field_str(item, "digest")
+                    if digest.starts_with("sha256:") {
+                        info.sha256 = digest[7..digest.len()].clone()
+                    }
+                }
+            }
+        }
+    }
+    .Some(info)
+}

@@ -144,6 +144,7 @@ priv fn run_core_suite() {
     assert bloodtv.core.parse_m3u_epg_url("#EXTM3U\n") is .None
     let epg_xml = "<tv><programme start=\"20261227160000 +0000\" stop=\"20261227170000 +0000\" channel=\"c1\"><title>News</title><desc>Live</desc></programme><programme start=\"20261227170000 +0000\" stop=\"20261227180000 +0000\" channel=\"c1\"><title>Sports</title></programme></tv>"
     let epg = bloodtv.core.parse_xmltv(std.bytes.of_str(epg_xml))
+    let _ = bloodtv.core.Epg.from_programs(epg.all_programs().view_of())
     if bloodtv.core.parse_xmltv_time("20261227163000 +0000") is .Some(mid) {
         let _ = epg.now_next("c1", mid)
         let _ = epg.now_next("missing", mid)
@@ -162,8 +163,31 @@ priv fn run_core_suite() {
     let xlive = bloodtv.core.parse_xtream_live(xcfg, "[{\"stream_id\":1,\"name\":\"S1\",\"category_id\":\"1\"}]", xcats)
     let xvod = bloodtv.core.parse_xtream_vod(xcfg, "[{\"stream_id\":2,\"name\":\"M1\",\"category_id\":\"1\",\"container_extension\":\"mp4\"}]", xcats)
     let _ = bloodtv.core.filter_vod_channels(xvod.view_of(), "m1")
+    let _ = xcfg.series_stream_url("10", "mp4")
+    let _ = xcfg.series_info_url("12")
+    let xser = bloodtv.core.parse_xtream_series("[{\"series_id\":12,\"name\":\"Show\",\"category_id\":\"1\"}]", xcats)
+    let _ = bloodtv.core.filter_series(xser.view_of(), "sh")
+    let xsinfo = bloodtv.core.parse_xtream_series_info(xcfg, "12", "{\"info\":{\"name\":\"Show\"},\"episodes\":{\"1\":[{\"id\":\"10\",\"episode_num\":1,\"title\":\"Ep1\",\"container_extension\":\"mp4\"}]}}")
+    if !xsinfo.episodes.is_empty() {
+        let ep_ch = xsinfo.episodes[0].to_channel("Show")
+        lib.set_resume_position(ep_ch.url, 45.0, 600.0)
+        let _ = lib.resume_position(ep_ch.url)
+        lib.set_resume_position(ep_ch.url, 590.0, 600.0)
+    }
     let _ = lib.remove_playlist(0)
     let _ = xlive.len()
+
+    // Backup & QR coverage
+    let bk = bloodtv.core.export_backup_json(lib, 1_798_390_000, false)
+    if bloodtv.core.parse_backup_json(bk) is .Some(b) {
+        let dst = bloodtv.core.Library {}
+        let _ = bloodtv.core.merge_backup(mut dst, b.clone(), false)
+        let _ = bloodtv.core.merge_backup(mut dst, b, true)
+    }
+    if bloodtv.core.encode_qr("http://192.168.1.42:54321/A7K9M2") is .Some(q) {
+        let _ = q.get(0, 0)
+        let _ = q.to_rgba(2, 1)
+    }
 }
 
 priv fn serve_once(fd: std.os.Fd, resp: str) needs { std.sys.Net } {
@@ -211,6 +235,11 @@ priv fn run_sources_suite() needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks,
     assert rc is .Err(.Cancelled)
     let rs = try bloodtv.sources.stream_url("http://127.0.0.1:${port}/c", "", "", { => false }, { _ => true })
     assert rs is .Ok(_)
+
+    assert bloodtv.sources.map_os_error(1001) == .TimedOut
+    assert bloodtv.sources.map_os_error(1009) == .Offline
+    assert bloodtv.sources.map_os_error(1022) == .Transport(1022)
+    assert bloodtv.sources.NetError.Transport(1022).describe().contains("App Transport Security")
 }
 
 priv fn http_raw(port: u16, method: str, path: str) -> str needs { std.sys.Net } {
@@ -366,10 +395,43 @@ priv fn run_relay_suite() needs { std.sys.Net, std.sys.Random, std.sys.Clock, st
             std.tasks.Task.join_ok(move pump_t)
         }
     }
+
+    // Exercise SyncServer LAN sync HTTP server
+    let _ = bloodtv.relay.detect_lan_ipv4()
+    let open_sync: Option<(bloodtv.relay.SyncServer, std.os.Fd)> = try bloodtv.relay.SyncServer.open("{\"version\":1}")
+    if move open_sync is .Some((ss, s_fd)) {
+        defer { ss.stop(); ss.release(); std.sys.Net.close_quiet(move s_fd) }
+        let _ = ss.sync_url()
+        let s_raw = s_fd.borrow().raw_fd()
+        let sch = std.sync.Channel.new<bloodtv.relay.SyncServer>(2)
+        defer std.sync.Channel.close_drain(move sch, { move s => s.release() })
+        match sch.send(ss.share()) { .Ok(_) => {}, .Err(.Full { item }) => item.release(), .Err(.Closed { item }) => item.release() }
+        sch.with_receiver { given =>
+            scope {
+                let st = fork {
+                    let rx = given.share()
+                    defer std.sync.Receiver.release(move rx)
+                    if move (try rx.recv()).ok() is .Some(s) {
+                        let fd = std.os.from_raw(s_raw)
+                        s.serve(fd)
+                        let _ = std.os.into_raw(move fd)
+                        s.release()
+                    }
+                }
+                let _ = http_raw(ss.port, "GET", "/${ss.code}")
+                let _ = http_raw(ss.port, "GET", "/")
+                let _ = http_raw(ss.port, "GET", "/bad")
+                let _ = http_raw(ss.port, "POST", "/${ss.code}")
+                ss.stop()
+                std.tasks.Task.join_ok(move st)
+            }
+        }
+    }
 }
 
 priv fn run_player_suite() needs { bloodtv.player.Av, mackit.base.Cf } {
     assert bloodtv.player.Moment { value: 2500, scale: 1000, flags: 1, epoch: 0 }.seconds() == 2.5
+    assert bloodtv.player.Moment.from_seconds(10.0).seconds() == 10.0
     assert bloodtv.player.Moment { value: 0, scale: 0, flags: 0, epoch: 0 }.seconds() == 0.0
     assert bloodtv.player.MacPlayer.open("", 1.0, false) is .None
     if move bloodtv.player.MacPlayer.open("http://127.0.0.1:9/live.m3u8", 0.8, false) is .Some(p) {
@@ -380,6 +442,9 @@ priv fn run_player_suite() needs { bloodtv.player.Av, mackit.base.Cf } {
         p.play()
         p.set_volume(0.5)
         p.set_muted(true)
+        let _ = p.position_seconds()
+        let _ = p.duration_seconds()
+        p.seek(10.0)
         let _ = p.tracks()
         p.select_audio(0)
         p.select_subtitle(.Some(0))
@@ -504,8 +569,39 @@ priv fn run_app_suite() needs { bloodtv.Runtime } {
     a.hear(.SelectFilter(.All))
     a.hear(.CycleAudio)
     a.hear(.CycleSubtitle)
+    a.set_series([bloodtv.core.SeriesItem { series_id: "12", name: "Show", group: "Drama" }])
+    a.hear(.SelectFilter(.Series))
+    a.hear(.OpenSeries(0))
+    a.set_series_info(bloodtv.core.SeriesInfo {
+        series_id: "12"
+        name: "Show"
+        seasons: [1]
+        episodes: [bloodtv.core.Episode { id: "10", season: 1, episode_num: 1, title: "Pilot", url: "http://ex/10.mp4" }]
+    })
+    a.hear(.SelectSeason(1))
+    a.hear(.PlayEpisode(0))
+    a.hear(.CloseSeries)
+    let _ = bloodtv.format_duration_mmss(125.0)
     a.hear(.LoadSamplePlaylist)
     let _ = bloodtv.short_label("/")
+
+    // Exercise update states, dialog text, and install refusals (the swap itself is covered by `blood test`)
+    let upd = bloodtv.core.UpdateInfo { version: "0.6.0", zip_url: "https://gh/a.zip" }
+    a.app_version = "0.5.0"
+    for stage in [bloodtv.UpdateStage.Idle, .Checking, .UpToDate, .Available(upd.clone()), .Installing(upd.clone()), .Ready("0.6.0"), .Failed("offline")] {
+        a.set_update_stage(stage.clone())
+        let _ = bloodtv.update_text(a)
+    }
+    a.hear(.OpenUpdateDialog)
+    a.hear(.CloseUpdateDialog)
+    let _ = bloodtv.running_app()
+    let _ = bloodtv.bundle_of_exe("/Applications/BloodTV.app/Contents/MacOS/bloodtv")
+    let _ = bloodtv.plist_string("<key>V</key><string>1</string>", "V")
+    let _ = bloodtv.check_for_update("http://127.0.0.1:9/latest", "0.5.0", { => true })
+    let bad = bloodtv.core.UpdateInfo { version: "0.6.0", sha256: "00" }
+    let _ = bloodtv.install_update(bloodtv.RunningApp {}, bad, [], bloodtv.release_policy())
+    let _ = bloodtv.core.is_newer_version("0.6.0", "0.5.0")
+    let _ = bloodtv.core.parse_release_json("{\"tag_name\":\"v0.6.0\",\"html_url\":\"https://gh/r\",\"assets\":[{\"name\":\"BloodTV-0.6.0-macos-arm64.zip\",\"digest\":\"sha256:ab\"}]}")
 
     // Exercise all headless UI views (`guide`, `tvguide`, `player`, `dialog`, `xtream`, `epg`, `float`)
     let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
@@ -515,6 +611,7 @@ priv fn run_app_suite() needs { bloodtv.Runtime } {
     let _ = bloodtv.render_look("dialog", std.path.join(tmp, "cov_dialog.png"))
     let _ = bloodtv.render_look("xtream", std.path.join(tmp, "cov_xtream.png"))
     let _ = bloodtv.render_look("epg", std.path.join(tmp, "cov_epg.png"))
+    let _ = bloodtv.render_look("update", std.path.join(tmp, "cov_update.png"))
     let _ = bloodtv.render_look("float", std.path.join(tmp, "cov_float.png"))
 
     // Exercise FULL `run_gui_with` + `window_loop` + `run_playlist_fetcher` + `close_screen` headlessly!
@@ -524,6 +621,11 @@ priv fn run_app_suite() needs { bloodtv.Runtime } {
     let _ = try std.sys.write_text(m3u_file, "#EXTM3U\n#EXTINF:-1 group-title=\"Test\",Loop\nhttp://127.0.0.1:9/live.m3u8\n")
     let script: Vec<bloodtv.Msg> = [
         .LoadSamplePlaylist
+        .OpenSyncDialog
+        .Tick
+        .CloseSyncDialog
+        .ExportBackup
+        .ImportBackup
         .PlayVisible(0)
         .TogglePause
         .TogglePause
@@ -537,12 +639,28 @@ priv fn run_app_suite() needs { bloodtv.Runtime } {
         .Tick
         .Tick
     ]
+    // Exercise SQLite channel & EPG cache (`bsqlite`)
+    let cache_db = std.path.join(cov_support, "cov_cache.db")
+    let csrc = bloodtv.core.PlaylistSource { name: "Cov", location: "https://cov.example/p.m3u" }
+    let ckey = bloodtv.playlist_cache_key(csrc)
+    let _ = bloodtv.load_playlist_cache(cache_db, ckey)
+    let _ = bloodtv.save_playlist_cache(cache_db, ckey, "Cov", bloodtv.core.sample_channels().view_of(), "https://cov.example/epg.xml", 1_798_390_000)
+    let _ = bloodtv.load_playlist_cache(cache_db, ckey)
+    let _ = bloodtv.load_playlist_page(cache_db, ckey, "Movies", false, "Sintel", 10, 0)
+    let _ = bloodtv.load_playlist_page(cache_db, ckey, "", true, "", 10, 0)
+    let _ = bloodtv.load_group_counts_cache(cache_db, ckey)
+    let cov_epg = bloodtv.core.parse_xmltv(std.bytes.of_str("<tv><programme start=\"20261227160000 +0000\" stop=\"20261227170000 +0000\" channel=\"c1\"><title>Show</title><desc>D</desc></programme></tv>"))
+    let _ = bloodtv.save_epg_cache(cache_db, "https://cov.example/epg.xml", cov_epg, 1_700_000_000, 1_798_390_000)
+    let _ = bloodtv.load_epg_cache(cache_db, "https://cov.example/epg.xml", 1_700_000_000)
+    let _ = bloodtv.query_epg_window_cache(cache_db, "https://cov.example/epg.xml", "c1", 1_798_380_000, 1_798_400_000)
+    let _ = bloodtv.delete_playlist_cache(cache_db, ckey)
+
     let _ = bloodtv.run_gui_with(.Some(m3u_file), move script, .Some(cov_support))
 }
 
 
 priv fn run_core_ffi_suite() {
-    assert bloodtv.core_ffi.version_str() == "0.4.0"
+    assert bloodtv.core_ffi.version_str() == "0.5.0"
     let _ = bloodtv.core_ffi.sample_channels_json()
     let m3u = "#EXTM3U url-tvg=\"https://epg.example/guide.xml\"\n#EXTINF:-1 tvg-id=\"ch1\" group-title=\"News\",Channel 1\nhttp://tv.example/1.ts\n"
     let _ = bloodtv.core_ffi.parse_m3u_json_str(m3u)
@@ -571,4 +689,21 @@ priv fn run_core_ffi_suite() {
     let _ = bloodtv.core_ffi.filter_channels_json_str("bad")
     let xml = "<tv><programme start=\"20261227120000 +0000\" stop=\"20261227130000 +0000\" channel=\"ch1\"><title>Show</title></programme></tv>"
     let _ = bloodtv.core_ffi.parse_xmltv_json_str(std.bytes.of_str(xml), "[\"ch1\"]", 1798374600, 10_800)
+    let sreq = std.json.encode(bloodtv.core_ffi.SeriesListRequest {
+        series_cats_json: "[{\"category_id\":\"1\",\"category_name\":\"Drama\"}]"
+        series_json: "[{\"series_id\":12,\"name\":\"Show\",\"category_id\":\"1\"}]"
+    })
+    let _ = bloodtv.core_ffi.parse_xtream_series_json_str(sreq)
+    let _ = bloodtv.core_ffi.parse_xtream_series_json_str("bad")
+    let ireq = std.json.encode(bloodtv.core_ffi.SeriesInfoRequest {
+        server: "http://xt.example:8080"
+        username: "u"
+        password: "p"
+        series_id: "12"
+        info_json: "{\"info\":{\"name\":\"Show\"},\"episodes\":{\"1\":[{\"id\":\"10\",\"episode_num\":1,\"title\":\"Ep1\"}]}}"
+    })
+    let _ = bloodtv.core_ffi.parse_xtream_series_info_json_str(ireq)
+    let _ = bloodtv.core_ffi.parse_xtream_series_info_json_str("bad")
+    let _ = bloodtv.core_ffi.parse_backup_json_str("{\"version\":1}")
+    let _ = bloodtv.core_ffi.parse_backup_json_str("bad")
 }

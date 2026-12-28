@@ -1,0 +1,86 @@
+/// Pure-Blood versioned JSON backup & LAN sync bundle shared across macOS and Android TV.
+namespace bloodtv.core
+
+pub const BACKUP_VERSION: u64 = 1
+
+@derive(Eq, Show, std.Json)
+pub struct BackupBundle {
+    pub version: u64 = BACKUP_VERSION
+    pub exported_unix: i64 = 0
+    pub playlists: Vec<PlaylistSource> = []
+    pub favorites: Vec<str> = []
+    pub recents: Vec<str> = []
+    pub resume_positions: Vec<ResumeEntry> = []
+    pub epg_url: str = ""
+}
+
+/// Serializes `Library` into a portable JSON backup bundle.
+/// When `lan_only` is true, omits local-file playlists (`is_file == true`) so Android TV only receives reachable network sources.
+pub fn export_backup_json(lib: Library, now_unix: i64, lan_only: bool) -> str {
+    let pls: Vec<PlaylistSource> = []
+    for p in lib.playlists {
+        if lan_only && p.is_file { continue }
+        pls.push(p.clone())
+    }
+    let bundle = BackupBundle {
+        version: BACKUP_VERSION
+        exported_unix: now_unix
+        playlists: pls
+        favorites: lib.favorites.clone()
+        recents: lib.recents.clone()
+        resume_positions: lib.resume_positions.clone()
+        epg_url: lib.epg_url.clone()
+    }
+    std.json.encode(bundle)
+}
+
+/// Parses a JSON backup bundle, validating schema version.
+pub fn parse_backup_json(raw: str) -> Option<BackupBundle> {
+    let .Ok(bundle) = (try std.json.decode<BackupBundle>(raw)) else { return .None }
+    if bundle.version == 0 || bundle.version > BACKUP_VERSION { return .None }
+    .Some(bundle)
+}
+
+/// Merges (or replaces when `replace == true`) a `BackupBundle` into `lib`.
+/// Returns the number of playlists applied from the bundle.
+pub fn merge_backup(mut lib: Library, bundle: BackupBundle, replace: bool) -> u64 {
+    if replace {
+        lib.playlists = []
+        lib.favorites = []
+        lib.recents = []
+        lib.resume_positions = []
+        lib.epg_url = ""
+        lib.active_playlist = 0
+    }
+
+    let applied: u64 = 0
+    for p in bundle.playlists {
+        if p.location.trim().is_empty() { continue }
+        let _ = lib.add_playlist(p.clone())
+        applied += 1
+    }
+
+    for fav in bundle.favorites {
+        if !fav.is_empty() && !lib.favorites.contains(fav) {
+            lib.favorites.push(fav.clone())
+        }
+    }
+
+    for rec in bundle.recents {
+        if !rec.is_empty() && !lib.recents.contains(rec) && lib.recents.len() < 30 {
+            lib.recents.push(rec.clone())
+        }
+    }
+
+    for r in bundle.resume_positions {
+        if !r.url.is_empty() && r.position_secs >= 5.0 {
+            lib.set_resume_position(r.url, r.position_secs, r.duration_secs)
+        }
+    }
+
+    if !bundle.epg_url.trim().is_empty() && (replace || lib.epg_url.trim().is_empty()) {
+        lib.epg_url = bundle.epg_url.trim().clone()
+    }
+
+    applied
+}

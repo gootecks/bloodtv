@@ -10,7 +10,7 @@ Package {
             "AVPlayer", "AVPlayerItem", "NSProcessInfo", "playerItemWithURL:", "playerWithPlayerItem:"
             "replaceCurrentItemWithPlayerItem:", "play", "playImmediatelyAtRate:", "pause"
             "setVolume:", "setMuted:", "isMuted", "timeControlStatus", "status", "error"
-            "currentTime", "duration", "setPreferredForwardBufferDuration:", "setAllowsExternalPlayback:"
+            "currentTime", "duration", "seekToTime:", "setPreferredForwardBufferDuration:", "setAllowsExternalPlayback:"
             "setPreventsDisplaySleepDuringVideoPlayback:", "beginActivityWithOptions:reason:", "endActivity:"
             "processInfo", "CFRunLoopRunInMode"
             "asset", "mediaSelectionGroupForMediaCharacteristic:", "options", "count", "objectAtIndex:"

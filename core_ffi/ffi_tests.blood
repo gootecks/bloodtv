@@ -2,7 +2,7 @@
 namespace bloodtv.core_ffi
 
 test "core_ffi parses M3U, Xtream, XMLTV, fuzzy filter, and sample channels over C ABI" {
-    assert(version_str() == "0.4.0")
+    assert(version_str() == "0.5.0")
 
     let sample = sample_channels_json()
     let .Ok(sample_payload) = (try std.json.decode<PlaylistPayload>(sample)) else {
@@ -108,4 +108,38 @@ test "core_ffi parses M3U, Xtream, XMLTV, fuzzy filter, and sample channels over
     let p7 = bloodtv_parse_m3u_json(bad_utf8.view_of(), mut len)
     assert(!p7.is_null())
     bloodtv_free(.Some(p7))
+
+    // Xtream Series & SeriesInfo C-ABI exports
+    let ser_req = std.json.encode(SeriesListRequest {
+        series_cats_json: "[{\"category_id\":\"5\",\"category_name\":\"Sci-Fi\"}]"
+        series_json: "[{\"series_id\":12,\"name\":\"Dark\",\"category_id\":\"5\"}]"
+    })
+    assert(parse_xtream_series_json_str(ser_req).contains("Dark"))
+    assert(parse_xtream_series_json_str("bad") == "[]")
+    let p8 = bloodtv_parse_xtream_series_json(std.bytes.of_str(ser_req), mut len)
+    assert(!p8.is_null() && len > 10)
+    bloodtv_free(.Some(p8))
+
+    let sinfo_req = std.json.encode(SeriesInfoRequest {
+        server: "http://xt.example:8080"
+        username: "demo"
+        password: "secret"
+        series_id: "12"
+        info_json: "{\"info\":{\"name\":\"Dark\"},\"episodes\":{\"1\":[{\"id\":\"101\",\"episode_num\":1,\"title\":\"Secrets\",\"container_extension\":\"mp4\"}]}}"
+    })
+    assert(parse_xtream_series_info_json_str(sinfo_req).contains("Secrets"))
+    assert(parse_xtream_series_info_json_str("bad").contains("\"episodes\":[]"))
+    let p9 = bloodtv_parse_xtream_series_info_json(std.bytes.of_str(sinfo_req), mut len)
+    assert(!p9.is_null() && len > 20)
+    bloodtv_free(.Some(p9))
+
+    // Backup JSON C-ABI export
+    let bk_json = bloodtv.core.export_backup_json(bloodtv.core.Library {
+        epg_url: "https://epg.example/g.xml"
+    }, 100, false)
+    assert(parse_backup_json_str(bk_json).contains("https://epg.example/g.xml"))
+    assert(parse_backup_json_str("bad") == "")
+    let p10 = bloodtv_parse_backup_json(std.bytes.of_str(bk_json), mut len)
+    assert(!p10.is_null() && len > 20)
+    bloodtv_free(.Some(p10))
 }

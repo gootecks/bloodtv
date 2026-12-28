@@ -11,6 +11,7 @@ pub enum NavFilter {
     All
     Favorites
     Vod
+    Series
     Group(str)
 }
 
@@ -34,6 +35,22 @@ pub struct Watching {
     pub audio_selected: u64 = 0
     pub sub_tracks: Vec<str> = []
     pub sub_selected: Option<u64> = .None
+    pub resume_applied: bool = false
+    pub resume_save_ticks: u64 = 0
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+}
+
+@derive(Eq, Show)
+pub enum UpdateStage {
+    Idle
+    Checking
+    UpToDate
+    Available(bloodtv.core.UpdateInfo)
+    Installing(bloodtv.core.UpdateInfo)
+    /// The new version is on disk; it takes over at the next launch.
+    Ready(str)
+    Failed(str)
 }
 
 @derive(Eq, Show)
@@ -52,8 +69,19 @@ pub enum Effect {
     LoadUrl(str, str)
     LoadFile(str, str)
     LoadXtream(str, bloodtv.core.XtreamConfig)
+    LoadSeriesInfo(bloodtv.core.XtreamConfig, str)
+    LoadPlaylistCached(bloodtv.core.PlaylistSource)
+    DeletePlaylistCache(str)
     LoadEpg(str)
     SaveLibrary
+    StartLanSync
+    StopLanSync
+    ExportBackupPanel
+    ImportBackupPanel
+    CheckUpdate
+    InstallUpdate(bloodtv.core.UpdateInfo)
+    OpenReleasePage
+    Relaunch
 }
 
 @derive(Eq, Show)
@@ -98,6 +126,21 @@ pub enum Msg {
     RemovePlaylist(u64)
     RefreshActive
     LoadSamplePlaylist
+    OpenSeries(u64)
+    CloseSeries
+    SelectSeason(u64)
+    PlayEpisode(u64)
+    OpenSyncDialog
+    CloseSyncDialog
+    ExportBackup
+    ImportBackup
+    OpenUpdateDialog
+    CloseUpdateDialog
+    CheckUpdate
+    InstallUpdate
+    OpenReleasePage
+    RelaunchApp
+    ToggleAutoUpdateCheck
     DismissNotice
 }
 
@@ -107,6 +150,11 @@ pub struct App {
     pub groups: Vec<bloodtv.core.GroupCount> = []
     pub visible: Vec<u64> = []
     pub vod_count: u64 = 0
+    pub series: Vec<bloodtv.core.SeriesItem> = []
+    pub visible_series: Vec<u64> = []
+    pub active_series: Option<bloodtv.core.SeriesInfo> = .None
+    pub active_season: u64 = 1
+    pub loading_series_info: bool = false
     pub filter: NavFilter = .All
     pub search: str = ""
     pub page: u64 = 0
@@ -128,6 +176,15 @@ pub struct App {
     pub xtream_pass: str = ""
     pub epg_dialog_open: bool = false
     pub epg_input: str = ""
+    pub sync_dialog_open: bool = false
+    pub sync_url: str = ""
+    pub sync_code: str = ""
+    pub sync_qr: Option<ui.ImageId> = .None
+    /// Version of the running app bundle; empty for a development binary, which can't update itself.
+    pub app_version: str = ""
+    pub update_dialog_open: bool = false
+    pub update_stage: UpdateStage = .Idle
+    pub relaunching: bool = false
     pub loading_playlist: bool = false
     pub notice: str = ""
     pub pending: Vec<Effect> = []
@@ -157,9 +214,25 @@ pub fn App.set_channels(mut a: App, title: str, move channels: Vec<bloodtv.core.
     a.recompute_visible()
 }
 
+pub fn App.set_series(mut a: App, move items: Vec<bloodtv.core.SeriesItem>) {
+    a.series = move items
+    a.active_series = .None
+    a.loading_series_info = false
+    a.visible_series = bloodtv.core.filter_series(a.series.view_of(), a.search)
+}
+
+pub fn App.set_series_info(mut a: App, move info: bloodtv.core.SeriesInfo) {
+    a.loading_series_info = false
+    let first_season: u64 = if !info.seasons.is_empty() { info.seasons[0] } else { 1 }
+    a.active_season = first_season
+    a.active_series = .Some(move info)
+}
+
 pub fn App.recompute_visible(mut a: App) {
+    a.visible_series = bloodtv.core.filter_series(a.series.view_of(), a.search)
     a.visible = match a.filter {
         .Vod => bloodtv.core.filter_vod_channels(a.channels.view_of(), a.search)
+        .Series => []
         .All => bloodtv.core.filter_channels(a.channels.view_of(), "", false, a.library.favorites.view_of(), a.search)
         .Favorites => bloodtv.core.filter_channels(a.channels.view_of(), "", true, a.library.favorites.view_of(), a.search)
         .Group(g) => bloodtv.core.filter_channels(a.channels.view_of(), g.clone(), false, a.library.favorites.view_of(), a.search)
@@ -215,6 +288,32 @@ pub fn App.tell(mut a: App, msg: str) {
     a.notice = msg.clone()
 }
 
+/// Starts a check unless one is running or an update is already on its way.
+pub fn App.start_update_check(mut a: App) {
+    if a.app_version.is_empty() { return }
+    match a.update_stage {
+        .Checking => return
+        .Installing(_) => return
+        .Ready(_) => return
+        _ => {}
+    }
+    a.update_stage = .Checking
+    a.pending.push(.CheckUpdate)
+}
+
+/// Applies a result from the update worker. A check that fails in the background stays quiet.
+pub fn App.set_update_stage(mut a: App, move stage: UpdateStage) {
+    let quiet = !a.update_dialog_open && a.update_stage is .Checking && stage is .Failed(_)
+    a.update_stage = if quiet { .Idle } else { move stage }
+    if !a.update_dialog_open {
+        match a.update_stage {
+            .Ready(v) => a.tell("BloodTV ${v} is installed. Relaunch to use it.")
+            .Failed(why) => a.tell(why.clone())
+            _ => {}
+        }
+    }
+}
+
 priv fn queue_playlist_load(mut a: App, p: bloodtv.core.PlaylistSource) {
     a.loading_playlist = true
     if p.is_xtream {
@@ -254,6 +353,9 @@ pub fn App.hear(mut a: App, move msg: Msg) {
         .SelectFilter(f) => {
             a.filter = move f
             a.page = 0
+            if !(a.filter is .Series) {
+                a.active_series = .None
+            }
             a.recompute_visible()
         }
         .SetSearch(q) => {
@@ -449,6 +551,8 @@ pub fn App.hear(mut a: App, move msg: Msg) {
         .OpenUrlDialog => {
             a.url_dialog_open = true
             a.epg_dialog_open = false
+            a.sync_dialog_open = false
+            a.update_dialog_open = false
             a.url_input = ""
             a.name_input = ""
             a.xtream_user = ""
@@ -513,6 +617,8 @@ pub fn App.hear(mut a: App, move msg: Msg) {
         .OpenEpgDialog => {
             a.epg_dialog_open = true
             a.url_dialog_open = false
+            a.sync_dialog_open = false
+            a.update_dialog_open = false
             a.epg_input = a.library.epg_url.clone()
         }
         .CloseEpgDialog => {
@@ -537,7 +643,7 @@ pub fn App.hear(mut a: App, move msg: Msg) {
             if idx < a.library.playlists.len() {
                 let p = a.library.playlists[idx].clone()
                 a.library.active_playlist = idx
-                queue_playlist_load(mut a, p)
+                a.pending.push(.LoadPlaylistCached(p))
                 a.pending.push(.SaveLibrary)
             }
         }
@@ -552,12 +658,14 @@ pub fn App.hear(mut a: App, move msg: Msg) {
         .RemovePlaylist(idx) => {
             if idx < a.library.playlists.len() {
                 let removed_name = a.library.playlists[idx].name.clone()
+                let removed_key = playlist_cache_key(a.library.playlists[idx])
                 if a.library.remove_playlist(idx) {
+                    a.pending.push(.DeletePlaylistCache(removed_key))
                     a.pending.push(.SaveLibrary)
                     if a.active_playlist_name == removed_name {
                         if !a.library.playlists.is_empty() {
                             let next_p = a.library.playlists[a.library.active_playlist].clone()
-                            queue_playlist_load(mut a, next_p)
+                            a.pending.push(.LoadPlaylistCached(next_p))
                         } else {
                             a.set_channels("Built-in Test Streams", bloodtv.core.sample_channels())
                         }
@@ -581,8 +689,105 @@ pub fn App.hear(mut a: App, move msg: Msg) {
             }
         }
         .LoadSamplePlaylist => {
+            a.series = []
+            a.visible_series = []
+            a.active_series = .None
             a.set_channels("Built-in Test Streams", bloodtv.core.sample_channels())
             a.tell("Loaded built-in test HLS streams")
+        }
+        .OpenSeries(vis_idx) => {
+            if vis_idx < a.visible_series.len() {
+                let idx = a.visible_series[vis_idx]
+                if idx < a.series.len() {
+                    let s = a.series[idx].clone()
+                    if a.library.active_playlist < a.library.playlists.len() && a.library.playlists[a.library.active_playlist].is_xtream {
+                        let p = a.library.playlists[a.library.active_playlist]
+                        let cfg = bloodtv.core.XtreamConfig {
+                            server: p.location.clone()
+                            username: p.username.clone()
+                            password: p.password.clone()
+                        }
+                        a.loading_series_info = true
+                        a.active_series = .Some(bloodtv.core.SeriesInfo {
+                            series_id: s.series_id.clone()
+                            name: s.name.clone()
+                            plot: s.plot.clone()
+                            cover: s.cover.clone()
+                        })
+                        a.pending.push(.LoadSeriesInfo(cfg, s.series_id))
+                    } else {
+                        a.tell("No active Xtream source for series details")
+                    }
+                }
+            }
+        }
+        .CloseSeries => {
+            a.active_series = .None
+            a.loading_series_info = false
+        }
+        .SelectSeason(season_num) => {
+            a.active_season = season_num
+        }
+        .PlayEpisode(ep_idx) => {
+            if a.active_series is .Some(info) {
+                if ep_idx < info.episodes.len() {
+                    let ep = info.episodes[ep_idx]
+                    let ch = ep.to_channel(info.name)
+                    a.library.note_watched(ch.url)
+                    a.pending.push(.PlayChannel(ch, 0))
+                    a.pending.push(.SaveLibrary)
+                }
+            }
+        }
+        .OpenSyncDialog => {
+            a.sync_dialog_open = true
+            a.url_dialog_open = false
+            a.epg_dialog_open = false
+            a.update_dialog_open = false
+            a.pending.push(.StartLanSync)
+        }
+        .CloseSyncDialog => {
+            a.sync_dialog_open = false
+            a.sync_url = ""
+            a.sync_code = ""
+            a.sync_qr = .None
+            a.pending.push(.StopLanSync)
+        }
+        .ExportBackup => {
+            a.pending.push(.ExportBackupPanel)
+        }
+        .ImportBackup => {
+            a.pending.push(.ImportBackupPanel)
+        }
+        .OpenUpdateDialog => {
+            if a.sync_dialog_open { a.hear(.CloseSyncDialog) }
+            a.url_dialog_open = false
+            a.epg_dialog_open = false
+            a.update_dialog_open = true
+            if !(a.update_stage is .Available(_)) { a.start_update_check() }
+        }
+        .CloseUpdateDialog => {
+            a.update_dialog_open = false
+        }
+        .CheckUpdate => {
+            a.start_update_check()
+        }
+        .InstallUpdate => {
+            if a.update_stage is .Available(found) {
+                let info = found.clone()
+                a.update_stage = .Installing(info.clone())
+                a.pending.push(.InstallUpdate(info))
+            }
+        }
+        .OpenReleasePage => {
+            a.pending.push(.OpenReleasePage)
+        }
+        .RelaunchApp => {
+            if a.update_stage is .Ready(_) { a.pending.push(.Relaunch) }
+        }
+        .ToggleAutoUpdateCheck => {
+            a.library.auto_update_check = !a.library.auto_update_check
+            a.pending.push(.SaveLibrary)
         }
         .DismissNotice => {
             a.notice = ""

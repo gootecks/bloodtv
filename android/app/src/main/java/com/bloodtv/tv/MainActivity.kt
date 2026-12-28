@@ -38,6 +38,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.C
@@ -108,6 +109,10 @@ private fun BloodTvApp(vm: BloodTvViewModel = viewModel()) {
                 channel = playing,
                 epgEntry = state.epg.entries[playing.epgKey()],
                 isFavorite = playing.url in state.favorites,
+                initialResumeMs = if (playing.isVod) state.resumePositionsMs[playing.url] ?: 0L else 0L,
+                onSaveResume = { posMs, durMs ->
+                    if (playing.isVod) vm.saveResumePosition(playing.url, posMs, durMs)
+                },
                 onBack = { vm.closePlayer() },
                 onToggleFavorite = { vm.toggleFavorite(playing.url) },
                 onZapPrev = { vm.zapChannel(-1) },
@@ -132,6 +137,15 @@ private fun BloodTvApp(vm: BloodTvViewModel = viewModel()) {
                 initialUrl = state.epgUrl,
                 onDismiss = { vm.openEpgDialog(false) },
                 onSubmit = { vm.loadEpg(it) },
+            )
+        }
+
+        if (state.showSyncDialog) {
+            SyncBackupDialog(
+                onDismiss = { vm.openSyncDialog(false) },
+                onSyncLan = { vm.syncFromLanUrl(it) },
+                onImportJson = { vm.importBackupJson(it) },
+                onExportBackup = { vm.exportBackupToFile() },
             )
         }
     }
@@ -175,7 +189,7 @@ private fun BrowseScreen(state: BloodTvUiState, vm: BloodTvViewModel) {
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp)
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
             ) {
                 TvActionButton(
                     label = "+ Source",
@@ -190,6 +204,12 @@ private fun BrowseScreen(state: BloodTvUiState, vm: BloodTvViewModel) {
                     onClick = { vm.openEpgDialog(true) },
                 )
             }
+            TvActionButton(
+                label = "Sync from Mac / Backup",
+                accent = false,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                onClick = { vm.openSyncDialog(true) },
+            )
 
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -219,6 +239,16 @@ private fun BrowseScreen(state: BloodTvUiState, vm: BloodTvViewModel) {
                             badge = "$vodCount",
                             selected = state.section == NavSection.VOD,
                             onClick = { vm.selectSection(NavSection.VOD) },
+                        )
+                    }
+                }
+                if (state.series.isNotEmpty()) {
+                    item {
+                        SidebarItem(
+                            label = "Series",
+                            badge = "${state.series.size}",
+                            selected = state.section == NavSection.SERIES,
+                            onClick = { vm.selectSection(NavSection.SERIES) },
                         )
                     }
                 }
@@ -303,6 +333,7 @@ private fun BrowseScreen(state: BloodTvUiState, vm: BloodTvViewModel) {
                     NavSection.ALL -> "All Channels"
                     NavSection.FAVORITES -> "Favorites"
                     NavSection.VOD -> "Movies (VOD)"
+                    NavSection.SERIES -> state.activeSeries?.name?.ifBlank { "Series" } ?: "Series"
                     NavSection.TV_GUIDE -> "TV Guide"
                     NavSection.GROUP -> state.selectedGroup.ifEmpty { "Group" }
                 }
@@ -357,6 +388,8 @@ private fun BrowseScreen(state: BloodTvUiState, vm: BloodTvViewModel) {
 
             if (state.section == NavSection.TV_GUIDE) {
                 TvGuideTimeline(state = state, onPlay = { vm.playChannel(it) })
+            } else if (state.section == NavSection.SERIES) {
+                SeriesBrowser(state = state, vm = vm)
             } else {
                 ChannelList(
                     state = state,
@@ -393,6 +426,7 @@ private fun ChannelList(
                 channel = ch,
                 nowNext = epgEntry?.nowNext,
                 isFavorite = isFav,
+                resumeMs = if (ch.isVod) state.resumePositionsMs[ch.url] ?: 0L else 0L,
                 onClick = { onPlay(ch) },
                 onToggleFav = { onToggleFav(ch) },
             )
@@ -405,6 +439,7 @@ private fun ChannelRow(
     channel: Channel,
     nowNext: NowNext?,
     isFavorite: Boolean,
+    resumeMs: Long = 0L,
     onClick: () -> Unit,
     onToggleFav: () -> Unit,
 ) {
@@ -463,14 +498,16 @@ private fun ChannelRow(
                 )
                 if (channel.isVod) {
                     Spacer(Modifier.width(8.dp))
+                    val vodLabel = if (resumeMs >= 5_000L) "RESUME ${formatMmSs(resumeMs)}" else "VOD"
+                    val vodBg = if (resumeMs >= 5_000L) Color(0xFF10B981) else Crimson
                     Text(
-                        text = "VOD",
+                        text = vodLabel,
                         color = Color.White,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .clip(RoundedCornerShape(4.dp))
-                            .background(Crimson)
+                            .background(vodBg)
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
@@ -514,6 +551,152 @@ private fun ChannelRow(
             )
         }
     }
+}
+
+@Composable
+private fun SeriesBrowser(state: BloodTvUiState, vm: BloodTvViewModel) {
+    val active = state.activeSeries
+    if (active != null) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+            ) {
+                TvActionButton("<- Back", false, onClick = { vm.closeSeries() })
+                if (active.seasons.isNotEmpty()) {
+                    for (sNum in active.seasons.take(12)) {
+                        TvActionButton(
+                            label = "S$sNum",
+                            accent = state.activeSeason == sNum,
+                            onClick = { vm.selectSeason(sNum) },
+                        )
+                    }
+                }
+            }
+            if (state.loadingSeriesInfo) {
+                LinearProgressIndicator(
+                    color = Crimson,
+                    trackColor = BgCard,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+                )
+            }
+            val eps = active.episodes.filter { active.seasons.isEmpty() || it.season == state.activeSeason }
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(eps, key = { "${it.season}_${it.id}" }) { ep ->
+                    val resumeMs = state.resumePositionsMs[ep.url] ?: 0L
+                    var focused by remember { mutableStateOf(false) }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (focused) BgCardFocused else BgCard)
+                            .border(if (focused) 2.dp else 1.dp, if (focused) Crimson else BorderSubtle, RoundedCornerShape(12.dp))
+                            .onFocusChanged { focused = it.isFocused }
+                            .focusable()
+                            .clickable { vm.playEpisode(ep, active.name) }
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "E${ep.episodeNum} · ${ep.title}",
+                                color = TextPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (ep.plot.isNotBlank()) {
+                                Text(
+                                    text = ep.plot,
+                                    color = TextMuted,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (resumeMs >= 5_000L) {
+                            Text(
+                                text = "RESUME ${formatMmSs(resumeMs)}",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color(0xFF10B981))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    val q = state.query.trim().lowercase()
+    val filtered = if (q.isEmpty()) state.series else state.series.filter {
+        it.name.lowercase().contains(q) || it.group.lowercase().contains(q)
+    }
+    if (filtered.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("No series available.", color = TextMuted, fontSize = 16.sp)
+        }
+        return
+    }
+    LazyColumn(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        items(filtered, key = { it.seriesId }) { s ->
+            var focused by remember { mutableStateOf(false) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (focused) BgCardFocused else BgCard)
+                    .border(if (focused) 2.dp else 1.dp, if (focused) Crimson else BorderSubtle, RoundedCornerShape(12.dp))
+                    .onFocusChanged { focused = it.isFocused }
+                    .focusable()
+                    .clickable { vm.openSeries(s) }
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = s.name,
+                        color = TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = s.group + (if (s.rating.isNotBlank()) " · ★ ${s.rating}" else ""),
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun formatMmSs(ms: Long): String {
+    val total = (ms / 1000L).coerceAtLeast(0L)
+    val h = total / 3600L
+    val m = (total % 3600L) / 60L
+    val s = total % 60L
+    val mm = m.toString().padStart(2, '0')
+    val ss = s.toString().padStart(2, '0')
+    return if (h > 0) "$h:$mm:$ss" else "$mm:$ss"
 }
 
 @Composable
@@ -626,6 +809,8 @@ private fun PlayerScreen(
     channel: Channel,
     epgEntry: EpgEntry?,
     isFavorite: Boolean,
+    initialResumeMs: Long = 0L,
+    onSaveResume: (Long, Long) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onToggleFavorite: () -> Unit,
     onZapPrev: () -> Unit,
@@ -647,7 +832,7 @@ private fun PlayerScreen(
         if (channel.referrer.isNotBlank()) headers["Referer"] = channel.referrer
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setUserAgent(channel.userAgent.ifBlank { "BloodTV/0.4.0 (Android TV)" })
+            .setUserAgent(channel.userAgent.ifBlank { "BloodTV/0.5.0 (Android TV)" })
             .setDefaultRequestProperties(headers)
         val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
 
@@ -656,6 +841,9 @@ private fun PlayerScreen(
             .build()
             .apply {
                 setMediaItem(MediaItem.fromUri(channel.url))
+                if (channel.isVod && initialResumeMs >= 5_000L) {
+                    seekTo(initialResumeMs)
+                }
                 playWhenReady = true
                 prepare()
             }
@@ -696,8 +884,24 @@ private fun PlayerScreen(
         }
         exoPlayer.addListener(listener)
         onDispose {
+            if (channel.isVod) {
+                onSaveResume(exoPlayer.currentPosition, exoPlayer.duration.coerceAtLeast(0L))
+            }
             exoPlayer.removeListener(listener)
             exoPlayer.release()
+        }
+    }
+
+    LaunchedEffect(exoPlayer, channel.url, channel.isVod) {
+        if (channel.isVod) {
+            while (true) {
+                delay(5000L)
+                val pos = exoPlayer.currentPosition
+                val dur = exoPlayer.duration.coerceAtLeast(0L)
+                if (pos >= 5_000L) {
+                    onSaveResume(pos, dur)
+                }
+            }
         }
     }
 
@@ -1040,6 +1244,108 @@ private fun AddSourceDialog(
             TvActionButton("Cancel", false, onClick = onDismiss)
         }
     )
+}
+
+@Composable
+private fun SyncBackupDialog(
+    onDismiss: () -> Unit,
+    onSyncLan: (String) -> Unit,
+    onImportJson: (String) -> Unit,
+    onExportBackup: () -> String,
+) {
+    var modeLan by remember { mutableStateOf(true) }
+    var lanUrl by remember { mutableStateOf("") }
+    var jsonText by remember { mutableStateOf("") }
+    var exportMsg by remember { mutableStateOf("") }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .width(560.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(BgPanel)
+                .border(1.dp, BorderSubtle, RoundedCornerShape(16.dp))
+                .padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Sync from Mac & JSON Backup",
+                color = TextPrimary,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TvActionButton("LAN Sync (Mac)", modeLan, onClick = { modeLan = true })
+                TvActionButton("JSON Backup", !modeLan, onClick = { modeLan = false })
+            }
+            if (modeLan) {
+                Text(
+                    text = "Open 'Sync to TV / Backup' in BloodTV on your Mac (same Wi-Fi) and enter the short LAN address below:",
+                    color = TextMuted,
+                    fontSize = 12.sp,
+                )
+                OutlinedTextField(
+                    value = lanUrl,
+                    onValueChange = { lanUrl = it },
+                    placeholder = { Text("192.168.1.42:54321/A7K9M2", color = TextMuted) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Crimson,
+                        unfocusedBorderColor = BorderSubtle,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedContainerColor = BgCard,
+                        unfocusedContainerColor = BgCard,
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    TvActionButton("Cancel", false, onClick = onDismiss)
+                    Spacer(Modifier.width(10.dp))
+                    TvActionButton("Pull from Mac", true, onClick = { onSyncLan(lanUrl) })
+                }
+            } else {
+                Text(
+                    text = "Paste a BloodTV JSON backup to import, or export your current library to local storage:",
+                    color = TextMuted,
+                    fontSize = 12.sp,
+                )
+                OutlinedTextField(
+                    value = jsonText,
+                    onValueChange = { jsonText = it },
+                    placeholder = { Text("{\"version\":1,\"playlists\":[...]}", color = TextMuted) },
+                    maxLines = 4,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Crimson,
+                        unfocusedBorderColor = BorderSubtle,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedContainerColor = BgCard,
+                        unfocusedContainerColor = BgCard,
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (exportMsg.isNotEmpty()) {
+                    Text(exportMsg, color = Color(0xFF10B981), fontSize = 11.sp)
+                }
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    TvActionButton("Export JSON", false, onClick = {
+                        exportMsg = "Saved: ${onExportBackup()}"
+                    })
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvActionButton("Cancel", false, onClick = onDismiss)
+                        TvActionButton("Import JSON", true, onClick = { onImportJson(jsonText) })
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

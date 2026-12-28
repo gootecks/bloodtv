@@ -17,6 +17,11 @@ pub fn Moment.seconds(m: Moment) -> f64 {
     }
 }
 
+pub fn Moment.from_seconds(secs: f64) -> Moment {
+    let clamped = if secs < 0.0 { 0.0 } else { secs }
+    Moment { value: (clamped * 1000.0).to_i64(), scale: 1000, flags: 1, epoch: 0 }
+}
+
 @derive(Eq, Show)
 pub enum PlayState {
     Loading
@@ -62,6 +67,8 @@ pub shareable extern service Av {
     @objc("status") fn item_status(item: mackit.base.Ref) -> i64
     @objc("error") fn item_error(item: mackit.base.Ref) -> Option<mackit.base.Ref>
     @objc("currentTime") fn current_time(p: mackit.base.Ref) -> Moment
+    @objc("duration") fn item_duration(item: mackit.base.Ref) -> Moment
+    @objc("seekToTime:") fn seek_to_time(p: mackit.base.Ref, time: Moment)
     @objc("asset") fn item_asset(item: mackit.base.Ref) -> Option<mackit.base.Ref>
     @objc("mediaSelectionGroupForMediaCharacteristic:") fn media_group(asset: mackit.base.Ref, characteristic: mackit.base.Ref) -> Option<mackit.base.Ref>
     @objc("options") fn group_options(group: mackit.base.Ref) -> Option<mackit.base.Ref>
@@ -166,6 +173,24 @@ pub fn MacPlayer.set_volume(p: MacPlayer, volume: f32) needs { Av } {
 pub fn MacPlayer.set_muted(p: MacPlayer, muted: bool) needs { Av } {
     if p.closed { return }
     Av.set_muted(p.player, if muted { 1 } else { 0 })
+}
+
+/// Returns the current playback position in seconds (0.0 if unknown/closed).
+pub fn MacPlayer.position_seconds(p: MacPlayer) -> f64 needs { Av } {
+    if p.closed { return 0.0 }
+    Av.current_time(p.player).seconds()
+}
+
+/// Returns the current item's total duration in seconds (0.0 for live streams or unknown).
+pub fn MacPlayer.duration_seconds(p: MacPlayer) -> f64 needs { Av } {
+    if p.closed { return 0.0 }
+    Av.item_duration(p.item).seconds()
+}
+
+/// Seeks playback to `seconds` (used for VOD and Series episode resume).
+pub fn MacPlayer.seek(p: MacPlayer, seconds: f64) needs { Av } {
+    if p.closed || seconds < 0.0 { return }
+    Av.seek_to_time(p.player, Moment.from_seconds(seconds))
 }
 
 /// Queries available audio (`AVMediaCharacteristicAudible`) and subtitle (`AVMediaCharacteristicLegible`)

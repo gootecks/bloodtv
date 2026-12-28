@@ -1,0 +1,277 @@
+/// Pure-Blood ISO/IEC 18004 QR Code encoder (Versions 1–4, Byte mode, ECC Level L, Mask 0).
+/// Zero external dependencies — renders directly to RGBA pixels for Metal GPU upload on macOS.
+namespace bloodtv.core
+
+@derive(Eq, Show)
+pub struct QrCode {
+    pub version: u64
+    pub size: u64
+    pub modules: Vec<bool>
+}
+
+pub fn QrCode.get(q: QrCode, x: u64, y: u64) -> bool {
+    if x >= q.size || y >= q.size { return false }
+    q.modules[y * q.size + x]
+}
+
+/// Renders the QR code to an RGBA8 image buffer (`scale` pixels per module, `quiet` white border modules).
+pub fn QrCode.to_rgba(q: QrCode, scale: u32, quiet: u32) -> (Vec<u8>, u32, u32) {
+    let sc = if scale == 0 { 1u32 } else { scale }
+    let total_mods = q.size.to_u32() + quiet * 2
+    let dim = total_mods * sc
+    let out: Vec<u8> = []
+    for py in 0..dim {
+        let my = py / sc
+        for px in 0..dim {
+            let mx = px / sc
+            let dark = if mx >= quiet && my >= quiet && (mx - quiet).to_u64() < q.size && (my - quiet).to_u64() < q.size {
+                q.get((mx - quiet).to_u64(), (my - quiet).to_u64())
+            } else {
+                false
+            }
+            if dark {
+                out.push(0x0Du8); out.push(0x0Du8); out.push(0x10u8); out.push(0xFFu8)
+            } else {
+                out.push(0xFFu8); out.push(0xFFu8); out.push(0xFFu8); out.push(0xFFu8)
+            }
+        }
+    }
+    (out, dim, dim)
+}
+
+/// Encodes up to 78 UTF-8 bytes into a scannable QR Code (Versions 1–4, ECC Level L).
+pub fn encode_qr(text: str) -> Option<QrCode> {
+    let data = std.bytes.of_str(text)
+    let n = data.len()
+    let (ver, data_cw, ecc_cw): (u64, u64, u64) = if n <= 17 {
+        (1, 19, 7)
+    } else if n <= 32 {
+        (2, 34, 10)
+    } else if n <= 53 {
+        (3, 55, 15)
+    } else if n <= 78 {
+        (4, 80, 20)
+    } else {
+        return .None
+    }
+
+    // Build bit stream: Mode 0100 (Byte), 8-bit length, payload bytes, terminator, pad bytes
+    let bits: Vec<u8> = []
+    push_bits(mut bits, 0x4u64, 4)
+    push_bits(mut bits, n, 8)
+    for b in data {
+        push_bits(mut bits, b.to_u64(), 8)
+    }
+    let cap_bits = data_cw * 8
+    let term = std.num.min(4, cap_bits - bits.len())
+    for _ in 0..term { bits.push(0u8) }
+    while bits.len() % 8 != 0 { bits.push(0u8) }
+
+    let codewords: Vec<u8> = []
+    let bi: u64 = 0
+    while bi < bits.len() {
+        let byte: u8 = 0
+        for k in 0..8u64 {
+            byte = (byte << 1) | bits[bi + k]
+        }
+        codewords.push(byte)
+        bi += 8
+    }
+    let pad_toggle = true
+    while codewords.len() < data_cw {
+        codewords.push(if pad_toggle { 0xECu8 } else { 0x11u8 })
+        pad_toggle = !pad_toggle
+    }
+
+    // Compute Reed-Solomon ECC codewords over GF(256)
+    let ecc = rs_remainder(codewords.view_of(), ecc_cw)
+    let all_cw: Vec<u8> = []
+    for c in codewords { all_cw.push(c) }
+    for e in ecc { all_cw.push(e) }
+
+    let size = 17 + 4 * ver
+    let modules: Vec<bool> = []
+    let is_func: Vec<bool> = []
+    for _ in 0..(size * size) {
+        modules.push(false)
+        is_func.push(false)
+    }
+
+    // Place Finder patterns (top-left, top-right, bottom-left) + separators
+    place_finder(mut modules, mut is_func, size, 0, 0)
+    place_finder(mut modules, mut is_func, size, size - 7, 0)
+    place_finder(mut modules, mut is_func, size, 0, size - 7)
+
+    // Place Alignment pattern for versions 2..4
+    if ver >= 2 {
+        let center = size - 7
+        place_alignment(mut modules, mut is_func, size, center, center)
+    }
+
+    // Place Timing patterns
+    for i in 8..(size - 8) {
+        let dark = (i % 2) == 0
+        set_func(mut modules, mut is_func, size, i, 6, dark)
+        set_func(mut modules, mut is_func, size, 6, i, dark)
+    }
+
+    // Reserve Format info areas & Dark module
+    for i in 0..9u64 {
+        if i != 6 {
+            set_func(mut modules, mut is_func, size, 8, i, false)
+            set_func(mut modules, mut is_func, size, i, 8, false)
+        }
+    }
+    for i in 0..8u64 {
+        set_func(mut modules, mut is_func, size, size - 1 - i, 8, false)
+        set_func(mut modules, mut is_func, size, 8, size - 1 - i, false)
+    }
+    set_func(mut modules, mut is_func, size, 8, size - 8, true) // Dark module
+
+    // Place data + ECC bits in zig-zag columns from right to left
+    let total_bits = all_cw.len() * 8
+    let bit_idx: u64 = 0
+    let col: i64 = size.to_i64() - 1
+    let upward = true
+    while col > 0 {
+        if col == 6 { col -= 1 }
+        for step in 0..size {
+            let row = if upward { size - 1 - step } else { step }
+            for dx in 0..2u64 {
+                let x = col.to_u64() - dx
+                let idx = row * size + x
+                if !is_func[idx] {
+                    let bit = if bit_idx < total_bits {
+                        ((all_cw[bit_idx / 8] >> (7 - (bit_idx % 8)).to_u8()) & 1u8) != 0
+                    } else {
+                        false
+                    }
+                    bit_idx += 1
+                    // Apply Mask 0: (row + x) % 2 == 0
+                    let masked = if ((row + x) % 2) == 0 { !bit } else { bit }
+                    modules[idx] = masked
+                }
+            }
+        }
+        upward = !upward
+        col -= 2
+    }
+
+    // Write 15-bit Format Information (ECC Level L = 01, Mask 0 = 000 -> data = 0b01000 = 8)
+    let fmt = format_bits_bch(0x08u64)
+    for i in 0..6u64 { set_func(mut modules, mut is_func, size, 8, i, ((fmt >> i) & 1) != 0) }
+    set_func(mut modules, mut is_func, size, 8, 7, ((fmt >> 6) & 1) != 0)
+    set_func(mut modules, mut is_func, size, 8, 8, ((fmt >> 7) & 1) != 0)
+    set_func(mut modules, mut is_func, size, 7, 8, ((fmt >> 8) & 1) != 0)
+    for i in 9..15u64 { set_func(mut modules, mut is_func, size, 14 - i, 8, ((fmt >> i) & 1) != 0) }
+
+    for i in 0..8u64 { set_func(mut modules, mut is_func, size, size - 1 - i, 8, ((fmt >> i) & 1) != 0) }
+    for i in 8..15u64 { set_func(mut modules, mut is_func, size, 8, size - 15 + i, ((fmt >> i) & 1) != 0) }
+
+    .Some(QrCode { version: ver, size, modules })
+}
+
+priv fn push_bits(mut bits: Vec<u8>, val: u64, count: u64) {
+    let i = count
+    while i > 0 {
+        i -= 1
+        bits.push(((val >> i) & 1).to_u8())
+    }
+}
+
+priv fn set_func(mut modules: Vec<bool>, mut is_func: Vec<bool>, size: u64, x: u64, y: u64, dark: bool) {
+    if x < size && y < size {
+        let idx = y * size + x
+        modules[idx] = dark
+        is_func[idx] = true
+    }
+}
+
+priv fn place_finder(mut modules: Vec<bool>, mut is_func: Vec<bool>, size: u64, ox: u64, oy: u64) {
+    for dy in -1..8i64 {
+        for dx in -1..8i64 {
+            let x = ox.to_i64() + dx
+            let y = oy.to_i64() + dy
+            if x < 0 || y < 0 || x >= size.to_i64() || y >= size.to_i64() { continue }
+            let dark = if dx < 0 || dy < 0 || dx > 6 || dy > 6 {
+                false
+            } else if dx == 0 || dx == 6 || dy == 0 || dy == 6 {
+                true
+            } else if dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4 {
+                true
+            } else {
+                false
+            }
+            set_func(mut modules, mut is_func, size, x.to_u64(), y.to_u64(), dark)
+        }
+    }
+}
+
+priv fn place_alignment(mut modules: Vec<bool>, mut is_func: Vec<bool>, size: u64, cx: u64, cy: u64) {
+    for dy in -2..3i64 {
+        for dx in -2..3i64 {
+            let ax = if dx < 0 { -dx } else { dx }
+            let ay = if dy < 0 { -dy } else { dy }
+            let d = if ax > ay { ax } else { ay }
+            let dark = d == 0 || d == 2
+            set_func(mut modules, mut is_func, size, (cx.to_i64() + dx).to_u64(), (cy.to_i64() + dy).to_u64(), dark)
+        }
+    }
+}
+
+priv fn format_bits_bch(data5: u64) -> u64 {
+    let rem = data5 << 10
+    let gen: u64 = 0x537
+    let i: i64 = 4
+    while i >= 0 {
+        if ((rem >> (i.to_u64() + 10)) & 1) != 0 {
+            rem = rem ^ (gen << i.to_u64())
+        }
+        i -= 1
+    }
+    ((data5 << 10) | rem) ^ 0x5412
+}
+
+priv fn gf_mul(a_in: u8, b_in: u8) -> u8 {
+    let a = a_in.to_u64()
+    let b = b_in.to_u64()
+    let res: u64 = 0
+    for _ in 0..8u64 {
+        if (b & 1) != 0 { res = res ^ a }
+        let hi = (a & 0x80) != 0
+        a = (a << 1) & 0xFF
+        if hi { a = a ^ 0x1D }
+        b = b >> 1
+    }
+    res.to_u8()
+}
+
+priv fn rs_remainder(data: [u8], ec_len: u64) -> Vec<u8> {
+    // Build generator polynomial of degree ec_len
+    let gen: Vec<u8> = [1u8]
+    let root: u8 = 1u8
+    for _ in 0..ec_len {
+        let next: Vec<u8> = []
+        for _ in 0..(gen.len() + 1) { next.push(0u8) }
+        for j in 0..gen.len() {
+            next[j] = next[j] ^ gen[j]
+            next[j + 1] = next[j + 1] ^ gf_mul(gen[j], root)
+        }
+        gen = next
+        root = gf_mul(root, 2u8)
+    }
+
+    let rem: Vec<u8> = []
+    for _ in 0..ec_len { rem.push(0u8) }
+    for b in data {
+        let factor = b ^ rem[0]
+        for j in 0..(ec_len - 1) {
+            rem[j] = rem[j + 1]
+        }
+        rem[ec_len - 1] = 0u8
+        for j in 0..ec_len {
+            rem[j] = rem[j] ^ gf_mul(gen[j + 1], factor)
+        }
+    }
+    rem
+}

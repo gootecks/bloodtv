@@ -12,14 +12,48 @@ pub struct PlaylistSource {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct ResumeEntry {
+    pub url: str
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
 pub struct Library {
     pub playlists: Vec<PlaylistSource> = []
     pub favorites: Vec<str> = []
     pub recents: Vec<str> = []
+    pub resume_positions: Vec<ResumeEntry> = []
     pub active_playlist: u64 = 0
     pub epg_url: str = ""
     pub volume: f32 = 1.0
     pub muted: bool = false
+    pub auto_update_check: bool = true
+}
+
+/// Returns the saved playback resume position in seconds for a VOD/episode URL, or `0.0`.
+pub fn Library.resume_position(lib: Library, url: str) -> f64 {
+    for r in lib.resume_positions {
+        if r.url == url { return r.position_secs }
+    }
+    0.0
+}
+
+/// Updates or clears the saved playback resume position for a VOD/episode URL.
+/// Positions under 5s or at/past 95% completion automatically clear the resume entry.
+pub fn Library.set_resume_position(mut lib: Library, url: str, position_secs: f64, duration_secs: f64) {
+    if lib.resume_positions.find_index({ r => r.url == url }) is .Some(i) {
+        let _ = try lib.resume_positions.remove(i)
+    }
+    let finished = duration_secs > 30.0 && (position_secs / duration_secs) >= 0.95
+    if position_secs < 5.0 || finished {
+        return
+    }
+    let next: Vec<ResumeEntry> = [ResumeEntry { url: url.clone(), position_secs, duration_secs }]
+    for r in lib.resume_positions {
+        if next.len() < 200 { next.push(r.clone()) }
+    }
+    lib.resume_positions = next
 }
 
 pub fn Library.is_favorite(lib: Library, url: str) -> bool {
@@ -87,6 +121,27 @@ pub fn filter_vod_channels(channels: [Channel], query: str) -> Vec<u64> {
     let out: Vec<u64> = []
     for r in ranked {
         if r.index < candidates.len() { out.push(candidates[r.index]) }
+    }
+    out
+}
+
+/// Returns indices of Xtream Series matching an optional fuzzy query.
+pub fn filter_series(series: [SeriesItem], query: str) -> Vec<u64> {
+    let q = query.trim()
+    if q.is_empty() {
+        let all: Vec<u64> = []
+        for i in 0..series.len() { all.push(i) }
+        return all
+    }
+    let labels: Vec<str> = []
+    for s in series {
+        labels.push("${s.name} ${s.group}")
+    }
+    let m = fuzzy.Matcher.new(.Smart)
+    let ranked = m.rank_lines(q.clone(), labels.view_of(), 500, .Fuzzy)
+    let out: Vec<u64> = []
+    for r in ranked {
+        if r.index < series.len() { out.push(r.index) }
     }
     out
 }

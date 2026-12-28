@@ -84,6 +84,7 @@ test "hex_encode, hex_decode, and error descriptions cover all valid & invalid p
     assert describe_net_error(.HttpStatus(403)).contains("403")
     assert describe_net_error(.TooLarge).contains("large")
     assert describe_net_error(.Cancelled).contains("Cancelled")
+    assert describe_net_error(.Transport(1022)).contains("-1022")
 }
 
 test "resolve_url and rewrite_hls_playlist cover all URI forms" {
@@ -310,6 +311,58 @@ test "relay full serve + run_pump + HLS proxy end-to-end over loopback" {
                 assert resp_405.starts_with("HTTP/1.1 405")
                 assert resp_404.starts_with("HTTP/1.1 404")
                 assert resp_live.starts_with("HTTP/1.1 200 OK") && resp_live.contains("seg-1.ts")
+            }
+        }
+    }
+}
+
+test "SyncServer serves backup JSON over LAN HTTP with pairing code and HTML landing page" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let _ = detect_lan_ipv4()
+        let payload = "{\"version\":1,\"playlists\":[]}"
+        let (srv, listener) = SyncServer.open(payload)?
+        defer {
+            srv.stop()
+            srv.release()
+            std.sys.Net.close_quiet(move listener)
+        }
+        let port = srv.port
+        let code = srv.code.clone()
+        assert srv.sync_url().contains(":${port}/${code}")
+        let raw_fd = listener.borrow().raw_fd()
+
+        let ch = std.sync.Channel.new<SyncServer>(2)
+        defer std.sync.Channel.close_drain(move ch, { move s => s.release() })
+        match ch.send(srv.share()) { .Ok(_) => {}, .Err(.Full { item }) => item.release(), .Err(.Closed { item }) => item.release() }
+
+        ch.with_receiver { given =>
+            scope {
+                let t = fork {
+                    let rx = given.share()
+                    defer std.sync.Receiver.release(move rx)
+                    if move (try rx.recv()).ok() is .Some(s) {
+                        let fd = std.os.from_raw(raw_fd)
+                        s.serve(fd)
+                        let _ = std.os.into_raw(move fd)
+                        s.release()
+                    }
+                }
+                let r_ok = http_get_raw(port, "GET", "/${code}")
+                let r_sync = http_get_raw(port, "GET", "/sync/${code}")
+                let r_head = http_get_raw(port, "HEAD", "/${code}")
+                let r_root = http_get_raw(port, "GET", "/")
+                let r_404 = http_get_raw(port, "GET", "/WRONG1")
+                let r_405 = http_get_raw(port, "POST", "/${code}")
+
+                srv.stop()
+                std.tasks.Task.join_ok(move t)
+
+                assert r_ok.starts_with("HTTP/1.1 200 OK") && r_ok.contains("\"version\":1")
+                assert r_sync.starts_with("HTTP/1.1 200 OK") && r_sync.contains("\"version\":1")
+                assert r_head.starts_with("HTTP/1.1 200 OK")
+                assert r_root.starts_with("HTTP/1.1 200 OK") && r_root.contains("BloodTV LAN Sync")
+                assert r_404.starts_with("HTTP/1.1 404")
+                assert r_405.starts_with("HTTP/1.1 405")
             }
         }
     }

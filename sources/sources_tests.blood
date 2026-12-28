@@ -107,3 +107,25 @@ test "stream_url streams live bytes, handles early stop, HTTP errors, and BadUrl
         assert res is .Ok(_)
     }
 }
+
+test "map_os_error and NetError.describe map NSURLError codes accurately" {
+    assert map_os_error(1001) == .TimedOut
+    assert map_os_error(1009) == .Offline
+    assert map_os_error(0) == .Offline
+    assert map_os_error(1022) == .Transport(1022)
+    assert map_os_error(1202) == .Transport(1202)
+
+    assert NetError.BadUrl.describe().contains("Invalid")
+    assert NetError.Offline.describe().contains("internet")
+    assert NetError.TimedOut.describe().contains("timed out")
+    assert NetError.HttpStatus(403).describe().contains("403")
+    assert NetError.TooLarge.describe().contains("large")
+    assert NetError.Cancelled.describe().contains("Cancelled")
+    assert NetError.Transport(1003).describe().contains("-1003")
+    assert NetError.Transport(1004).describe().contains("-1004")
+    assert NetError.Transport(1005).describe().contains("-1005")
+    assert NetError.Transport(1022).describe().contains("App Transport Security")
+    assert NetError.Transport(1200).describe().contains("-1200")
+    assert NetError.Transport(1202).describe().contains("-1202")
+    assert NetError.Transport(9999).describe().contains("-9999")
+}
