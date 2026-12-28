@@ -1,4 +1,5 @@
 build/
+release.sh
 .DS_Store
 /Default.*.m3u
 *.png

@@ -90,14 +90,9 @@ Switch between M3U/M3U8 URLs and Xtream Codes API login (auto-loading Live TV, M
 
 ### macOS (Apple Silicon, macOS 15+)
 
-1. **[Download the latest `.dmg` from GitHub Releases](https://github.com/isbkch/bloodtv/releases/latest)** (2.3 MB DMG / 1.9 MB ZIP).
+1. **[Download the latest `.dmg` from GitHub Releases](https://github.com/isbkch/bloodtv/releases/latest)** (2.4 MB DMG / 1.9 MB ZIP).
 2. Open the disk image and drag **BloodTV.app** into **Applications**.
-3. Since this release is ad-hoc signed (not yet Apple-notarized), clear macOS Gatekeeper quarantine once before first launch:
-
-```sh
-xattr -cr /Applications/BloodTV.app
-open /Applications/BloodTV.app
-```
+3. Launch **BloodTV** directly — releases are Developer ID signed and Apple-notarized, so no Gatekeeper workaround is required.
 
 ### Android TV (64-bit `arm64-v8a`, Android 9+ / API 28+)
 
@@ -143,8 +138,13 @@ blood test
 # Run tests + LLVM PGO coverage gate (enforces >= 90% function coverage)
 ./scripts/coverage
 
-# Build & sign the standalone 2.1 MB macOS app bundle (build/BloodTV.app)
+# Build & sign the standalone 3.4 MB macOS app bundle (build/BloodTV.app)
 ./scripts/bundle
+
+# Or build a Developer ID signed & Apple-notarized .dmg + .zip release:
+# BLOODTV_CODESIGN_IDENTITY="Developer ID Application: ..." \
+# BLOODTV_NOTARY_PROFILE="YOUR_NOTARY_PROFILE" \
+#   ./scripts/bundle --dmg
 
 # Launch BloodTV
 open build/BloodTV.app
@@ -220,6 +220,70 @@ BloodTV ships with **26 unit and loopback integration tests** across every packa
 | `bloodtv.sources` | **100.0%** (8/8) | Real loopback `NSURLSession` one-shot GET & live chunked streaming (`200`, `404`, `503`, `TooLarge`, `Cancelled`, `BadUrl`) |
 | `bloodtv.window` | **80.0%** (8/10) | `AVPlayerLayer` attachment on hidden `NSWindow`, fullscreen check/toggle, `MPRemoteCommandCenter` & `MPNowPlayingInfoCenter` |
 | **Total** | **97.8%** (136/139) | Enforced via `./scripts/coverage` (`blood build --pgo=generate` + `llvm-profdata`) |
+
+---
+
+## Roadmap to v1.0.0 & Contributing
+
+BloodTV is actively moving toward a rock-solid **`v1.0.0`** for both **macOS (Apple Silicon)** and **Android TV (`arm64-v8a`)**. Contributions, bug reports, real-world playlist/EPG edge cases, and PRs are very welcome!
+
+### Planned Milestones
+
+#### `v0.5.0` — Scale, Series & Seamless TV Setup
+- [ ] **SQLite channel & EPG cache (`pkg/bsqlite`)** for instant startup and flat memory on 50k–200k channel playlists
+- [ ] **Xtream Codes Series (Seasons & Episodes)** + VOD resume playback position
+- [ ] **Mac → Android TV QR / LAN playlist sync** & JSON backup export/import (no typing long URLs with a TV remote)
+
+#### `v0.6.0` — Playback Hardening & Native Polish
+- [ ] **macOS `AudioToolbox` audio fallback** for MPEG-TS feeds using `MP2` / `AC3` / `DTS` (keeping zero external dylibs)
+- [ ] **MPEG-TS 33-bit PTS wrap-around & exponential-backoff reconnects** for 24/7 live streams
+- [ ] **Android TV in-player Quick Channel Zap mini-guide**, local `.m3u` USB/storage import, and emulator/device UI tests
+- [ ] **macOS AirPlay (`AVRoutePickerView`)** and drag-and-drop `.m3u` window support
+
+#### `v1.0.0` — Production Release
+- [ ] **Apple Developer ID signing & notarization** (removes the `xattr -cr` Gatekeeper step on macOS)
+- [ ] **Dedicated Android release keystore** for seamless in-place APK upgrades
+- [ ] **GitHub Actions CI/CD** running `blood check`, `blood test`, `./scripts/coverage` (≥90% gate), and `./scripts/build_android` on every PR and tag
+- [ ] **In-app update notifications** via GitHub Releases
+
+### How to Collaborate
+
+Whether you write **Blood**, **Kotlin / Jetpack Compose**, **C / JNI**, or **macOS AppKit/AVFoundation**, there's an easy place to jump in:
+
+1. **Pick an item above or open an issue** at [github.com/isbkch/bloodtv/issues](https://github.com/isbkch/bloodtv/issues) to share ideas, report stream/EPG parsing edge cases, or claim a milestone task.
+2. **Fork, branch, and run the checks** before opening a Pull Request:
+   - Blood changes: `blood check && ./scripts/coverage` (must stay **≥ 90%** LLVM PGO function coverage).
+   - Android TV changes: `./scripts/build_android`.
+3. **Test on real hardware:** Feedback from Nvidia Shield TV, Google TV Streamer, Android TV boxes, and real-world M3U/Xtream/XMLTV feeds is especially valuable.
+
+#### Contribute with an AI Coding Agent (Gemini, Claude, Codex, etc.)
+
+Want to pair with your AI coding agent to pick up a roadmap item? Copy and paste this prompt directly into your agent:
+
+````text
+You are helping me contribute to BloodTV (https://github.com/isbkch/bloodtv), a native macOS (Apple Silicon) & Android TV IPTV player written in Blood (v0.0.25) with a shared C-ABI core (`core_ffi/` -> `libbloodtv_core.so`) and a Jetpack Compose + Media3 ExoPlayer Android TV shell (`android/`).
+
+1. Setup & Environment:
+   - Clone https://github.com/isbkch/bloodtv (or inspect the current checkout if already cloned) and read `README.md` and `workspace.blood`.
+   - Check if `blood` (v0.0.25) is installed (`export PATH="$HOME/.blood/bin:$PATH" && blood --version`). If missing, install it with:
+     `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`
+   - Run `blood check && blood test` to confirm a clean baseline.
+   - If we are working on Android TV, also verify Android SDK/NDK (API 28+) and JDK 21 are available for `./scripts/build_android`.
+
+2. Pick a Roadmap Item:
+   - Read the "Roadmap to v1.0.0" section in `README.md` and list the unchecked items for `v0.5.0`, `v0.6.0`, and `v1.0.0` (and check open GitHub issues if `gh` is available).
+   - Ask me which item I want to work on, then propose a concise implementation plan before editing code.
+
+3. Engineering Rules & Verification:
+   - Create a dedicated feature branch (e.g., `feat/<short-name>`).
+   - Keep macOS strictly zero external dylibs (Apple system frameworks only) and keep shared IPTV parsing/EPG/search logic in pure Blood (`core/` + `core_ffi/`) so both macOS and Android TV benefit.
+   - Write thorough unit/integration tests and update `tools/cov/main.blood` if new Blood functions are added.
+   - Before finishing, verify all gates pass:
+     - `blood check`
+     - `./scripts/coverage` (must pass >= 90% LLVM PGO function coverage)
+     - `./scripts/bundle` (macOS changes) and/or `./scripts/build_android` (Android TV / `core_ffi` changes)
+   - Summarize the changes, test results, and help me open a clean Pull Request against `main`.
+````
 
 ---
 

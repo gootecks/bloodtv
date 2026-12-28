@@ -765,35 +765,35 @@ pub fn render_look(page: str, out_path: str) -> bool needs { ui.WindowHost } {
     a.now_unix = 1_798_390_000
     let demo_m3u = """
 #EXTM3U
-#EXTINF:-1 tvg-id="bbc.news" tvg-logo="https://demo/bbc.png" group-title="News",BBC World News HD
-http://iptv.example/live/bbc_world.ts
-#EXTINF:-1 tvg-id="aje.news" tvg-logo="https://demo/aje.png" group-title="News",Al Jazeera English
-https://live-hls-web-aje.getaj.net/AJE/index.m3u8
-#EXTINF:-1 tvg-id="sky.f1" tvg-logo="https://demo/f1.png" group-title="Sports",Sky Sports F1 4K
-http://iptv.example/live/sky_f1.ts
-#EXTINF:-1 tvg-id="euro.1" tvg-logo="https://demo/euro.png" group-title="Sports",Eurosport 1 HD
-http://iptv.example/live/eurosport1.ts
-#EXTINF:-1 tvg-id="apple.bip" group-title="Movies",Apple BipBop Test
+#EXTINF:-1 tvg-id="harbour.news" tvg-logo="https://demo/harbour.png" group-title="News",Harbour News HD
+http://iptv.example/live/harbour.ts
+#EXTINF:-1 tvg-id="meridian.news" tvg-logo="https://demo/meridian.png" group-title="News",Meridian World
+https://iptv.example/meridian/index.m3u8
+#EXTINF:-1 tvg-id="circuit.1" tvg-logo="https://demo/circuit.png" group-title="Sports",Circuit Sport 4K
+http://iptv.example/live/circuit.ts
+#EXTINF:-1 tvg-id="summit.1" tvg-logo="https://demo/summit.png" group-title="Sports",Summit Sport HD
+http://iptv.example/live/summit.ts
+#EXTINF:-1 tvg-id="test.card" group-title="Movies",Colour Test Card
 https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_ts/master.m3u8
 #EXTINF:-1 tvg-id="mux.bbb" group-title="Movies",Big Buck Bunny HLS
 https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8
-#EXTINF:-1 tvg-id="nasa.uhd" group-title="Documentary",NASA TV UHD
+#EXTINF:-1 tvg-id="space.uhd" group-title="Documentary",Deep Space UHD
 https://ntv1.akamaized.net/hls/live/2014075/NASA-NTV1-HLS/master.m3u8
 """
     let demo_epg = """
 <tv>
-  <programme start="20261227160000 +0000" stop="20261227173000 +0000" channel="bbc.news"><title>World News Today</title></programme>
-  <programme start="20261227173000 +0000" stop="20261227183000 +0000" channel="bbc.news"><title>HARDtalk</title></programme>
-  <programme start="20261227160000 +0000" stop="20261227180000 +0000" channel="aje.news"><title>Inside Story</title></programme>
-  <programme start="20261227160000 +0000" stop="20261227183000 +0000" channel="sky.f1"><title>Formula 1 Grand Prix Live</title></programme>
-  <programme start="20261227183000 +0000" stop="20261227193000 +0000" channel="sky.f1"><title>Paddock Post-Race Show</title></programme>
-  <programme start="20261227160000 +0000" stop="20261227174500 +0000" channel="euro.1"><title>Alpine Skiing World Cup</title></programme>
+  <programme start="20261227160000 +0000" stop="20261227173000 +0000" channel="harbour.news"><title>Evening Bulletin</title></programme>
+  <programme start="20261227173000 +0000" stop="20261227183000 +0000" channel="harbour.news"><title>The Long Interview</title></programme>
+  <programme start="20261227160000 +0000" stop="20261227180000 +0000" channel="meridian.news"><title>World Report</title></programme>
+  <programme start="20261227160000 +0000" stop="20261227183000 +0000" channel="circuit.1"><title>Endurance Racing Live</title></programme>
+  <programme start="20261227183000 +0000" stop="20261227193000 +0000" channel="circuit.1"><title>Post-Race Show</title></programme>
+  <programme start="20261227160000 +0000" stop="20261227174500 +0000" channel="summit.1"><title>Downhill Skiing</title></programme>
 </tv>
 """
     a.set_channels("My IPTV Playlist", bloodtv.core.parse_m3u(demo_m3u))
     a.epg = bloodtv.core.parse_xmltv(std.bytes.of_str(demo_epg))
-    let _ = a.library.toggle_favorite("http://iptv.example/live/sky_f1.ts")
-    let _ = a.library.toggle_favorite("https://live-hls-web-aje.getaj.net/AJE/index.m3u8")
+    let _ = a.library.toggle_favorite("http://iptv.example/live/circuit.ts")
+    let _ = a.library.toggle_favorite("https://iptv.example/meridian/index.m3u8")
 
     let win: Win = .Main
     match page {
@@ -864,10 +864,10 @@ https://ntv1.akamaized.net/hls/live/2014075/NASA-NTV1-HLS/master.m3u8
         )
         if turn == 1 && win == .Main {
             let _ = r.with_window(.Main) { mut w =>
-                a.logos.insert("https://demo/bbc.png", w.upload_image(demo_logo_rgba(0xB91C1C).view_of(), 40, 28))
-                a.logos.insert("https://demo/aje.png", w.upload_image(demo_logo_rgba(0xD97706).view_of(), 40, 28))
-                a.logos.insert("https://demo/f1.png", w.upload_image(demo_logo_rgba(0xC82342).view_of(), 40, 28))
-                a.logos.insert("https://demo/euro.png", w.upload_image(demo_logo_rgba(0x2563EB).view_of(), 40, 28))
+                a.logos.insert("https://demo/harbour.png", w.upload_image(demo_logo_rgba(0xB91C1C).view_of(), 40, 28))
+                a.logos.insert("https://demo/meridian.png", w.upload_image(demo_logo_rgba(0xD97706).view_of(), 40, 28))
+                a.logos.insert("https://demo/circuit.png", w.upload_image(demo_logo_rgba(0xC82342).view_of(), 40, 28))
+                a.logos.insert("https://demo/summit.png", w.upload_image(demo_logo_rgba(0x2563EB).view_of(), 40, 28))
             }
         }
         r.invalidate_all()

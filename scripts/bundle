@@ -1,8 +1,14 @@
 #!/bin/sh
 # Builds a standalone macOS application bundle at build/BloodTV.app.
 # Options:
-#   --dmg     Also package build/BloodTV-<version>-macos-arm64.dmg and .zip with SHA256SUMS.txt
-#   --sign ID Sign with a Developer ID certificate instead of ad-hoc (`-`)
+#   --dmg                      Also package build/BloodTV-<version>-macos-arm64.dmg and .zip with SHA256SUMS.txt
+#   --sign ID                  Sign with a Developer ID certificate instead of ad-hoc (`-`)
+#   --notary-profile PROFILE   Notarize & staple via `xcrun notarytool` keychain profile (requires --sign)
+#   --version VER              Override CFBundleShortVersionString (default: 0.4.0)
+#
+# Environment (overridden by flags):
+#   BLOODTV_CODESIGN_IDENTITY  "Developer ID Application: ..." identity (default: "-")
+#   BLOODTV_NOTARY_PROFILE     keychain profile stored via `xcrun notarytool store-credentials`
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,16 +17,23 @@ app="$out/BloodTV.app"
 bin="$app/Contents/MacOS/bloodtv"
 version="0.4.0"
 make_dmg=0
-sign="-"
+sign="${BLOODTV_CODESIGN_IDENTITY:--}"
+notary_profile="${BLOODTV_NOTARY_PROFILE:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --dmg) make_dmg=1; shift ;;
     --sign) sign="${2:?--sign requires a signing identity}"; shift 2 ;;
+    --notary-profile) notary_profile="${2:?--notary-profile requires a keychain profile}"; shift 2 ;;
     --version) version="${2:?--version requires a version}"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
+
+if [ -n "$notary_profile" ] && [ "$sign" = "-" ]; then
+  echo "error: --notary-profile / BLOODTV_NOTARY_PROFILE requires a Developer ID --sign identity" >&2
+  exit 2
+fi
 
 export PATH="$HOME/.blood/bin:$PATH"
 
@@ -29,6 +42,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 echo "Building bloodtv $version (release, arm64)..."
 blood build bloodtv.main --release -o "$bin"
+strip -S "$bin"
 
 if [ ! -f "$root/assets/BloodTV.icns" ]; then
   python3 "$root/scripts/make_icon"
@@ -61,7 +75,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-codesign --force --deep --sign "$sign" "$app"
+if [ "$sign" = "-" ]; then
+  codesign --force --deep --sign - "$app"
+else
+  echo "Signing $app with $sign (hardened runtime)..."
+  codesign --force --sign "$sign" --options runtime --timestamp "$app"
+fi
 codesign --verify --deep --strict "$app"
 size=$(du -sh "$app" | awk '{print $1}')
 echo "Built $app ($size)"
@@ -69,18 +88,62 @@ echo "Built $app ($size)"
 if [ "$make_dmg" -eq 1 ]; then
   dmg="$out/BloodTV-$version-macos-arm64.dmg"
   zip="$out/BloodTV-$version-macos-arm64.zip"
+  apk="$out/BloodTV-$version-android-tv-arm64.apk"
   sums="$out/SHA256SUMS.txt"
+
+  rm -f "$dmg" "$zip" "$sums"
+
+  # Zip and notarize/staple the app BEFORE creating the DMG so both the
+  # standalone .zip and the .app inside the .dmg carry the stapled ticket.
+  ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+  if [ -n "$notary_profile" ]; then
+    echo "Notarizing $app with profile $notary_profile..."
+    xcrun notarytool submit "$zip" --keychain-profile "$notary_profile" --wait
+    xcrun stapler staple "$app"
+    xcrun stapler validate "$app"
+    rm -f "$zip"
+    ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+  fi
+
   stage=$(mktemp -d "${TMPDIR:-/tmp}/bloodtv-dmg.XXXXXX")
   trap 'rm -rf "$stage"' EXIT
 
   cp -R "$app" "$stage/BloodTV.app"
   ln -s /Applications "$stage/Applications"
 
-  rm -f "$dmg" "$zip" "$sums"
   hdiutil create -volname "BloodTV $version" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null
-  ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
-  (cd "$out" && shasum -a 256 "$(basename "$dmg")" "$(basename "$zip")" > "$sums")
+
+  if [ "$sign" != "-" ]; then
+    echo "Signing $dmg..."
+    codesign --force --sign "$sign" --timestamp \
+      --identifier dev.bloodtv.BloodTV.diskimage "$dmg"
+    codesign --verify --strict "$dmg"
+  fi
+
+  if [ -n "$notary_profile" ]; then
+    echo "Notarizing $dmg with profile $notary_profile..."
+    xcrun notarytool submit "$dmg" --keychain-profile "$notary_profile" --wait
+    xcrun stapler staple "$dmg"
+    xcrun stapler validate "$dmg"
+    spctl --assess --type execute --verbose "$app"
+    spctl --assess --type open --context context:primary-signature --verbose "$dmg"
+  fi
+
+  if [ -f "$apk" ]; then
+    (cd "$out" && shasum -a 256 "$(basename "$dmg")" "$(basename "$zip")" "$(basename "$apk")" > "$sums")
+  else
+    (cd "$out" && shasum -a 256 "$(basename "$dmg")" "$(basename "$zip")" > "$sums")
+  fi
 
   echo "Packaged:"
   ls -lh "$dmg" "$zip" "$sums"
+elif [ -n "$notary_profile" ]; then
+  tmpzip=$(mktemp "${TMPDIR:-/tmp}/bloodtv-notary.XXXXXX.zip")
+  trap 'rm -f "$tmpzip"' EXIT
+  ditto -c -k --sequesterRsrc --keepParent "$app" "$tmpzip"
+  echo "Notarizing $app with profile $notary_profile..."
+  xcrun notarytool submit "$tmpzip" --keychain-profile "$notary_profile" --wait
+  xcrun stapler staple "$app"
+  xcrun stapler validate "$app"
+  spctl --assess --type execute --verbose "$app"
 fi
