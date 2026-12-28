@@ -175,7 +175,7 @@ To regenerate headless Metal GPU screenshots of the UI without opening a window:
 | `Cmd+L` | Open Add Source dialog (M3U / M3U8 & Xtream Codes) |
 | `Cmd+E` | Load XMLTV EPG guide (`.xml` or `.xml.gz`) |
 | `Cmd+R` | Refresh active playlist & EPG |
-| `Cmd+F` | Toggle native fullscreen |
+| `Cmd+F` or double-click the video | Toggle native fullscreen |
 | `G` | Toggle 2D TV Guide Timeline (browsing) or Quick Channel Zap mini-guide (watching) |
 | `A` / `C` | Cycle audio tracks / cycle subtitles & closed captions |
 | `P` | Toggle Floating Picture-in-Picture window |
