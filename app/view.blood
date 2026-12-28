@@ -784,9 +784,13 @@ priv fn build_channel_row(
 priv fn draw_player(a: App, w: Watching, mut v: ui.View<Msg>) {
     let nn = a.epg_for(w.channel)
     v.stack("player_root", ui.Box { h: .Fill }) { mut v =>
-        // Click video background to wake/toggle OSD
-        v.col("canvas_hit", ui.Box { h: .Fill }) { mut v =>
-            v.on_click(.ToggleOverlay)
+        v.col("canvas_hit", ui.Box { h: .Fill }) { mut _v => () }
+        v.on_input { move e =>
+            match e.kind {
+                .Down { button, clicks } if button == .Left && clicks == 2 => .Send(.ToggleFullscreen)
+                .Down { button, clicks } if button == .Left && clicks == 1 => .Send(.ToggleOverlay)
+                _ => .Pass
+            }
         }
 
         // Center loading / error / retry card
