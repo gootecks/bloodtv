@@ -81,7 +81,7 @@ def render_icon(size: int) -> bytes:
             e1 = edge(nx, ny, ax, ay, bx, by)
             e2 = edge(nx, ny, bx, by, cx, cy)
             e3 = edge(nx, ny, cx, cy, ax, ay)
-            if e1 <= 0.0 and e2 <= 0.0 and e3 <= 0.0:
+            if e1 >= 0.0 and e2 >= 0.0 and e3 >= 0.0:
                 t = max(0.0, min(1.0, (nx + 0.25) / 0.70))
                 bg_r = 200.0 + 38.0 * t
                 bg_g = 28.0 + 28.0 * (1.0 - abs(ny))
