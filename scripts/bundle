@@ -13,7 +13,10 @@ set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 out="$root/build"
-app="$out/BloodTV.app"
+mkdir -p "$out"
+stage=$(mktemp -d "$out/.bundle.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+app="$stage/BloodTV.app"
 bin="$app/Contents/MacOS/bloodtv"
 version="0.6.5"
 make_dmg=0
@@ -37,7 +40,6 @@ fi
 
 export PATH="$HOME/.blood/bin:$PATH"
 
-rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 echo "Building bloodtv $version (release, arm64)..."
@@ -57,7 +59,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>BloodTV</string>
   <key>CFBundleIdentifier</key><string>dev.bloodtv.BloodTV</string>
   <key>CFBundleExecutable</key><string>bloodtv</string>
-  <key>CFBundleIconFile</key><string>BloodTV</string>
+  <key>CFBundleIconFile</key><string>BloodTV.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
@@ -67,6 +69,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>LSArchitecturePriority</key><array><string>arm64</string></array>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>BloodTV uses your local network to relay streams to AirPlay receivers and sync playlists with Android TV.</string>
   <key>NSAppTransportSecurity</key><dict>
     <!-- NSAllowsLocalNetworking would override this setting on modern macOS.
          IPTV providers can redirect HTTPS channels to arbitrary HTTP hosts. -->
@@ -82,6 +85,17 @@ else
   codesign --force --sign "$sign" --options runtime --timestamp "$app"
 fi
 codesign --verify --deep --strict "$app"
+# Publish only the finished bundle so Finder never caches an iconless build.
+rm -rf "$out/BloodTV.app"
+mv "$app" "$out/BloodTV.app"
+app="$out/BloodTV.app"
+rmdir "$stage"
+trap - EXIT
+touch "$app"
+lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+if [ -x "$lsregister" ]; then
+  "$lsregister" -f "$app" || echo "Warning: could not refresh Launch Services registration" >&2
+fi
 size=$(du -sh "$app" | awk '{print $1}')
 echo "Built $app ($size)"
 

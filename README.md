@@ -44,20 +44,21 @@ Most desktop IPTV apps either wrap a browser in Electron (150–300 MB, sluggish
 
 ### Key Advantages
 
-- **3.4 MB native binary, zero external dependencies:** Links strictly against Apple system frameworks (`AVFoundation`, `AppKit`, `CFNetwork`, `Foundation`, `MediaPlayer`, `Metal`, `QuartzCore`) with a custom macOS `.icns` icon. No Homebrew packages or bundled codecs required.
+- **3.4 MB native binary, zero external dependencies:** Links strictly against Apple system frameworks (`AVFoundation`, `AVKit`, `AppKit`, `CFNetwork`, `Foundation`, `MediaPlayer`, `Metal`, `QuartzCore`) with a custom macOS `.icns` icon. No Homebrew packages or bundled codecs required.
 - **Xtream Codes API + Movies (VOD) + M3U/M3U8:** Sign in with your provider's Xtream Codes server, username, and password (`player_api.php`) to load Live TV categories/channels, Movies (VOD), and automatic XMLTV EPG (`xmltv.php`), or open local/remote M3U playlists with full refresh/delete management and paged browsing for 50k+ channel lists.
 - **2D EPG TV Guide Timeline (`G`) + Channel Logos:** Parses plain `.xml` and gzipped `.xml.gz` XMLTV feeds (auto-discovered from `#EXTM3U url-tvg=...` or Xtream `xmltv.php`), rendering both a proportional 3-hour 2D TV Guide grid (`-2h` / `Now` / `+2h`) and Now/Next progress bars in channel rows, player OSD, and macOS Control Center — plus async disk-cached `tvg-logo` thumbnails.
 - **Audio & Subtitle Track Picker (`A` / `C`):** Native `AVMediaSelectionGroup` integration lets you switch audio languages and toggle closed captions / HLS subtitles right from the player OSD.
 - **Floating Picture-in-Picture (`P`) & macOS Media Keys:** Pop any live channel into a floating window over all macOS Spaces while browsing the guide, control playback with hardware media keys / AirPods (`MPRemoteCommandCenter`), and enjoy auto-hiding OSD + stall auto-recovery.
 - **Zero-copy hardware video compositing:** An `AVPlayerLayer`-backed `NSView` sits directly underneath Blood's transparent Metal `UiMetalView` (`window/plane.blood`). macOS composites video frames natively at 60fps with minimal CPU and battery draw while Blood renders translucent OSD controls and the quick-zap mini-guide on top.
+- **AirPlay on macOS:** In the main player’s top bar, click the AirPlay button and choose an Apple TV on the same network. Switch channels without reselecting the TV. Choose your Mac in the same picker to bring playback back.
 - **Smart stream routing:**
   - Clean `https://` HLS (`.m3u8`) and MP4 streams go **straight to `AVPlayer`** (`HLS Direct` / `MP4 Direct`).
-  - HLS feeds needing custom `User-Agent` / `Referer` headers or plain `http://` route through the **localhost HLS proxy** (`HLS Relay`), rewriting nested variant and segment URLs transparently.
+  - HLS feeds needing custom `User-Agent` / `Referer` headers or plain `http://` route through the **Mac’s HLS proxy** (`HLS Relay`), rewriting nested variant and segment URLs transparently.
   - Raw `.ts` and extensionless IPTV live endpoints stream through the **live MPEG-TS → HLS segmenter** (`TS -> HLS Relay`).
 - **Single-connection friendly channel zapping:** Switching channels bumps an atomic generation counter that cancels the previous upstream `NSURLSession` stream immediately, preventing HTTP 403/509 kicks on single-connection IPTV accounts.
 - **Real-world M3U / M3U8 support:** Handles `#EXTINF` attributes (`tvg-id`, `tvg-name`, `tvg-logo`, `group-title`, including commas inside quoted values), `#EXTGRP`, `#EXTVLCOPT:http-user-agent` / `http-referrer`, and Kodi-style `url|User-Agent=...&Referer=...` pipe options — from both local files (native `NSOpenPanel`) and remote URLs.
 - **Instant fuzzy search & keyboard control:** Built-in fuzzy ranking (`pkg/fuzzy`), group filters, persistent favorites and recents, and full keyboard navigation.
-- **Private by default:** Ephemeral `NSURLSession` (no cookies, no disk cache), localhost relay protected by a per-launch 128-bit random secret path token, and zero telemetry. The macOS app asks GitHub for the latest release at launch; turn that off in the update dialog (`Cmd+U`).
+- **Private by default:** Ephemeral `NSURLSession` (no cookies, no disk cache) and zero telemetry. The relay listens on the Mac’s network interfaces, but serves other devices only during AirPlay with a token specific to the current channel. Use a trusted LAN: relayed media travels over HTTP, even though the proxy hides provider URLs. The macOS app asks GitHub for the latest release at launch; turn that off in the update dialog (`Cmd+U`).
 
 ---
 
@@ -186,7 +187,7 @@ To regenerate headless Metal GPU screenshots of the UI without opening a window:
 | `Cmd+E` | Load XMLTV EPG guide (`.xml` or `.xml.gz`) |
 | `Cmd+R` | Refresh active playlist & EPG |
 | `Cmd+U` | Check for updates and install them (macOS) |
-| `Cmd+F` | Toggle native fullscreen |
+| `Cmd+F` or double-click the video | Toggle native fullscreen |
 | `G` | Toggle 2D TV Guide Timeline (browsing) or Quick Channel Zap mini-guide (watching) |
 | `A` / `C` | Cycle audio tracks / cycle subtitles & closed captions |
 | `P` | Toggle Floating Picture-in-Picture window |
@@ -210,7 +211,7 @@ BloodTV is organized into 8 cleanly separated Blood packages plus the Android TV
 | [`core_ffi/`](core_ffi/) | Stateless C-ABI shared library (`libbloodtv_core.so`, 621 KB stripped ARM64) cross-compiled with `blood build --emit cdylib --target aarch64-linux-android` |
 | [`android/`](android/) | Android TV APK (Jetpack Compose 10-foot D-Pad UI + Media3 ExoPlayer + thin C JNI bridge to `libbloodtv_core.so`) |
 | [`sources/`](sources/) | macOS `NSURLSession` networking (one-shot HTTP GET + live chunked streaming with custom headers) |
-| [`relay/`](relay/) | Localhost-only secret-token HTTP server serving live segmented `.m3u8`/`.ts` and proxied HLS playlists |
+| [`relay/`](relay/) | Token-protected HTTP server serving live segmented `.m3u8`/`.ts` and proxied HLS playlists to the Mac and AirPlay receivers |
 | [`player/`](player/) | Native macOS `AVFoundation` (`AVPlayer`, `AVPlayerItem`, display sleep prevention) |
 | [`window/`](window/) | AppKit bridge: `AVPlayerLayer` video plane under `UiMetalView`, `NSOpenPanel`, fullscreen toggle |
 | [`app/`](app/) | Application state (`model.blood`), Metal GPU views (`view.blood`), macOS self-update (`update.blood`), main event loop & headless `look` (`run.blood`) |
@@ -249,7 +250,8 @@ BloodTV is actively moving toward a rock-solid **`v1.0.0`** for both **macOS (Ap
 - [ ] **macOS `AudioToolbox` audio fallback** for MPEG-TS feeds using `MP2` / `AC3` / `DTS` (keeping zero external dylibs)
 - [ ] **MPEG-TS 33-bit PTS wrap-around & exponential-backoff reconnects** for 24/7 live streams
 - [ ] **Android TV in-player Quick Channel Zap mini-guide**, local `.m3u` USB/storage import, and emulator/device UI tests
-- [ ] **macOS AirPlay (`AVRoutePickerView`)** and drag-and-drop `.m3u` window support
+- [x] **macOS AirPlay (`AVRoutePickerView`)**
+- [ ] Drag-and-drop `.m3u` window support
 
 #### `v1.0.0` — Production Release
 - [ ] **Apple Developer ID signing & notarization** (removes the `xattr -cr` Gatekeeper step on macOS)

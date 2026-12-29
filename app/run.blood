@@ -2,7 +2,7 @@
 /// macOS media keys, Floating PiP, stall auto-recovery, and headless `look` renderer.
 namespace bloodtv
 
-pub bundle Runtime = { std.sys.Host, std.tasks.Tasks, ui.WindowHost, bloodtv.sources.Net, bloodtv.player.Av, bloodtv.window.AppKit, bloodtv.window.AppMenuHost, bloodtv.window.Layers, bloodtv.window.Panels, bloodtv.window.MediaDeck, mackit.base.Cf, mackit.base.Runtime }
+pub bundle Runtime = { std.sys.Host, std.tasks.Tasks, ui.WindowHost, bloodtv.relay.Sock, bloodtv.sources.Net, bloodtv.player.Av, bloodtv.window.AppKit, bloodtv.window.AppMenuHost, bloodtv.window.Layers, bloodtv.window.Panels, bloodtv.window.MediaDeck, mackit.base.Cf, mackit.base.Runtime }
 
 priv enum FetchJob {
     M3uUrl(str, str, str)
@@ -28,6 +28,7 @@ priv struct Screen {
     player: Vec<bloodtv.player.MacPlayer> = []
     plane: Option<bloodtv.window.Plane> = .None
     plane_win: Win = .Main
+    route_picker: Option<bloodtv.window.RoutePicker> = .None
     media_keys: Option<bloodtv.window.MediaKeys> = .None
     app_menu: Option<bloodtv.window.AppMenu> = .None
     about_configured: bool = false
@@ -685,35 +686,40 @@ priv fn window_loop(
             match move eff {
                 .PlayChannel(ch, vis_idx) => {
                     save_active_vod_resume(mut a, screen)
-                    close_player_only(mut screen, relay)
+                    // A new AVPlayer starts on this Mac, so keep the one that is on an AirPlay device.
+                    let keep = !screen.player.is_empty() && screen.player[0].is_external()
+                    if !keep { close_player_only(mut screen, relay) }
                     let (play_url, badge) = relay.prepare(ch)
-                    let opened = bloodtv.player.MacPlayer.open(play_url, a.library.volume, a.library.muted)
-                    match move opened {
-                        .Some(p) => {
-                            let target_win: Win = if a.floating { .Float } else { .Main }
-                            attach_plane(mut screen, mut r, target_win, p.raw())
-                            a.plane_attached = screen.plane is .Some(_)
-                            screen.player.push(p)
-                            a.watching = .Some(Watching {
-                                channel: ch
-                                visible_index: vis_idx
-                                play_url: play_url
-                                route_badge: badge
-                                stage: "Connecting..."
-                            })
+                    let playing = if keep {
+                        screen.player[0].swap(play_url)
+                    } else {
+                        let opened = bloodtv.player.MacPlayer.open(play_url, a.library.volume, a.library.muted)
+                        match move opened {
+                            .Some(p) => {
+                                let target_win: Win = if a.floating { .Float } else { .Main }
+                                attach_plane(mut screen, mut r, target_win, p.raw())
+                                screen.player.push(p)
+                                true
+                            }
+                            .None => false
                         }
-                        .None => {
-                            a.plane_attached = false
-                            a.tell("Could not open stream URL")
-                        }
+                    }
+                    if playing {
+                        a.plane_attached = screen.plane is .Some(_)
+                        a.watching = .Some(Watching {
+                            channel: ch
+                            visible_index: vis_idx
+                            play_url: play_url
+                            route_badge: badge
+                        })
+                    } else {
+                        clear_playback(mut a, mut screen, relay)
+                        a.tell("Could not open stream URL")
                     }
                 }
                 .StopPlayback => {
                     save_active_vod_resume(mut a, screen)
-                    close_player_only(mut screen, relay)
-                    a.plane_attached = false
-                    bloodtv.window.set_now_playing("", "", false)
-                    screen.last_now_playing = ""
+                    clear_playback(mut a, mut screen, relay)
                 }
                 .TogglePause => {
                     if !screen.player.is_empty() {
@@ -953,6 +959,11 @@ priv fn window_loop(
             }
         }
 
+        // Other devices may reach the relay only while video is on one of them.
+        let on_airplay = !screen.player.is_empty() && screen.player[0].is_external()
+        if relay.remote_allowed() != on_airplay { relay.set_remote(on_airplay) }
+        place_route_picker(a, screen, mut r)
+
         // Tend AVPlayer, sync playback status, auto-retry on prolonged stall, and update Control Center
         if !screen.player.is_empty() {
             screen.player[0].tend()
@@ -1038,7 +1049,9 @@ priv fn window_loop(
                         }
                     }
 
-                    if w.stage != next_stage || w.error != next_err || w.bytes_received != rst.bytes_received || w.segments_ready != rst.segments_ready {
+                    if w.stage != next_stage || w.error != next_err || w.on_airplay != on_airplay
+                        || w.bytes_received != rst.bytes_received || w.segments_ready != rst.segments_ready {
+                        w.on_airplay = on_airplay
                         w.stage = next_stage
                         w.error = next_err
                         w.bytes_received = rst.bytes_received
@@ -1084,14 +1097,40 @@ priv fn attach_plane(
     win: Win,
     player_ref: mackit.base.Ref,
 ) needs { bloodtv.window.AppKit, bloodtv.window.Layers, mackit.base.Cf, mackit.base.Runtime } {
-    if screen.plane is .Some(old) {
-        old.close()
-        screen.plane = .None
-    }
+    detach_plane(mut screen)
     let host = r.window_handle(win)
     if host != 0 {
         screen.plane = bloodtv.window.Plane.open(host, player_ref)
         screen.plane_win = win
+        if win == .Main {
+            screen.route_picker = bloodtv.window.RoutePicker.open(host, player_ref)
+        }
+    }
+}
+
+/// Shows the AirPlay button over its top-bar slot while the main-window controls are up.
+priv fn place_route_picker(a: App, screen: Screen, mut r: ui.app.Runner<Win, Msg>) needs { bloodtv.window.AppKit, bloodtv.window.Layers } {
+    let .Some(rp) = screen.route_picker else { return }
+    let shown = match a.watching {
+        .Some(w) => w.show_overlay && !a.floating
+        .None => false
+    }
+    let rect: Option<ui.Rect> = if !shown { .None } else {
+        match r.find_slot(Win.Main) {
+            .Some(ix) => match move r.take_slot(ix) {
+                .Some(slot) => {
+                    let found = slot.session.scene.rect_of(airplay_slot_id())
+                    r.restore_slot(ix, move slot)
+                    found
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    match rect {
+        .Some(at) => rp.place(at.x.to_f64(), at.y.to_f64(), at.w.to_f64(), at.h.to_f64())
+        .None => rp.set_visible(false)
     }
 }
 
@@ -1130,11 +1169,29 @@ priv fn declare_shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     sh.every("tick", std.time.millis(120), .Tick)
 }
 
-priv fn close_player_only(mut screen: Screen, relay: bloodtv.relay.Relay) needs { bloodtv.player.Av, bloodtv.window.Layers, mackit.base.Cf } {
+priv fn detach_plane(mut screen: Screen) needs { bloodtv.window.Layers, mackit.base.Cf } {
     if screen.plane is .Some(pl) {
         pl.close()
         screen.plane = .None
     }
+    if screen.route_picker is .Some(rp) {
+        rp.close()
+        screen.route_picker = .None
+    }
+}
+
+priv fn clear_playback(mut a: App, mut screen: Screen, relay: bloodtv.relay.Relay) needs { bloodtv.player.Av, bloodtv.window.Layers, bloodtv.window.MediaDeck, mackit.base.Cf } {
+    close_player_only(mut screen, relay)
+    a.watching = .None
+    a.floating = false
+    a.plane_attached = false
+    bloodtv.window.set_now_playing("", "", false)
+    screen.last_now_playing = ""
+}
+
+priv fn close_player_only(mut screen: Screen, relay: bloodtv.relay.Relay) needs { bloodtv.player.Av, bloodtv.window.Layers, mackit.base.Cf } {
+    relay.set_remote(false)
+    detach_plane(mut screen)
     while !screen.player.is_empty() {
         if (try screen.player.remove(0)) is .Ok(p) {
             p.close()

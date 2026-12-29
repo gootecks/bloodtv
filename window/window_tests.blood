@@ -1,13 +1,91 @@
-/// Unit tests for macOS AppKit, AVPlayerLayer, and MediaPlayer remote command helpers.
+/// Unit and integration tests for macOS window and remote command helpers.
 namespace bloodtv.window
 
-test "is_fullscreen, toggle_fullscreen, configure_about_window, and Plane.open handle invalid host safely" {
+@derive(Copy, Eq, Show)
+priv enum PickerTestWin { Main }
+
+@derive(Eq, Show)
+priv enum PickerTestMsg { Tick }
+
+@target(os: "macos")
+pub shareable extern service PickerTestHost {
+    @objc_class("AVPlayer") fn player_class() -> mackit.base.Ref
+    @objc("playerWithPlayerItem:") fn make_player(c: mackit.base.Ref, item: Option<mackit.base.Ref>) -> mackit.base.Ref
+    @objc("player") fn player(view: mackit.base.Ref) -> Option<mackit.base.Ref>
+    @objc("superview") fn superview(view: mackit.base.Ref) -> Option<mackit.base.Ref>
+    @objc("isHidden") fn is_hidden(view: mackit.base.Ref) -> u8
+    @objc("frame") fn frame(view: mackit.base.Ref) -> Rect
+}
+
+test "AppKit helpers and native playback views handle an invalid window host" {
     provide { AppKit, Layers, mackit.base.Cf, mackit.base.Runtime } {
         assert !is_fullscreen(0)
         toggle_fullscreen(0)
         configure_about_window(0)
         let dummy = mackit.base.ref_at(1)
         assert Plane.open(0, dummy) is .None
+        assert RoutePicker.open(0, dummy) is .None
+    }
+}
+
+test "AirPlay picker frame converts a top-left rect to AppKit coordinates" {
+    let interior = Rect { at: Point { x: 10.0, y: 654.0 }, size: Size { w: 30.0, h: 26.0 } }
+    let bottom = Rect { at: Point { x: 56.0, y: 0.0 }, size: Size { w: 33.0, h: 20.0 } }
+    assert picker_frame(700.0, 10.0, 20.0, 30.0, 26.0) == interior
+    assert picker_frame(300.0, 56.0, 280.0, 33.0, 20.0) == bottom
+}
+
+test "AirPlay picker attaches hidden, follows its slot, and detaches from its player" {
+    provide { ui.WindowHost, AppKit, Layers, PickerTestHost, mackit.base.Cf } {
+        let r = ui.app.Runner.open<PickerTestWin, PickerTestMsg>()
+        defer r.close()
+        let state = 0u8
+        let kind = ui.app.WindowKind.Standard {
+            initial_size: ui.Size { w: 400.0, h: 300.0 }
+            visible: false
+        }
+        let _ = r.next(
+            mut state,
+            { _s, mut sh =>
+                sh.window_with(.Main, "AirPlay Picker Test", ui.app.WindowSpec { kind, theme: .Dark })
+                sh.every("done", std.time.millis(20), .Tick)
+            },
+            { _id, _s, mut _v => {} },
+            { mut _s, move _m, mut _c => {} },
+        )
+        let host = r.window_handle(.Main)
+        assert host != 0
+
+        let pool = mackit.base.Cf.push()
+        defer mackit.base.Cf.pop(pool)
+        let player = PickerTestHost.make_player(PickerTestHost.player_class(), .None)
+        let .Some(picker) = RoutePicker.open(host, player) else { assert false; return }
+        // Keep the picker inspectable after close releases its ownership.
+        let view = mackit.base.Cf.retain(picker.view)
+        defer mackit.base.Cf.release(view)
+        assert PickerTestHost.superview(view) is .Some(parent) && parent.address() == picker.root.address()
+        let subviews = Layers.subviews(picker.root)
+        let count = subviews.count()
+        assert count > 0 && subviews.at(count - 1).address() == view.address()
+        assert PickerTestHost.player(view) is .Some(bound) && bound.address() == player.address()
+        assert PickerTestHost.is_hidden(view) != 0
+
+        let root_h = AppKit.bounds(picker.root).size.h
+        let first = Rect { at: Point { x: 10.0, y: root_h - 46.0 }, size: Size { w: 30.0, h: 26.0 } }
+        picker.place(10.0, 20.0, 30.0, 26.0)
+        assert PickerTestHost.frame(view) == first
+        assert PickerTestHost.is_hidden(view) == 0
+        picker.set_visible(false)
+        assert PickerTestHost.is_hidden(view) != 0
+        picker.set_visible(true)
+        assert PickerTestHost.is_hidden(view) == 0
+        let moved = Rect { at: Point { x: 52.0, y: root_h - 64.0 }, size: Size { w: 32.0, h: 24.0 } }
+        picker.place(52.0, 40.0, 32.0, 24.0)
+        assert PickerTestHost.frame(view) == moved
+
+        picker.close()
+        assert PickerTestHost.superview(view) is .None
+        assert PickerTestHost.player(view) is .None
     }
 }
 

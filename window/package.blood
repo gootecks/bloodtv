@@ -6,22 +6,23 @@ Package {
         Dep { name: "mackit.base", source: .Git { url: "https://github.com/erik-kroon/mackit.git", tag: "v0.1.0", path: "base" }, allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
+    test_deps: [Dep { name: "ui.app", source: .Blood, allow_ffi: true }]
     ffi: Ffi {
         symbols: [
-            "AVPlayerLayer", "CGColor", "MPNowPlayingInfoCenter", "MPRemoteCommandCenter"
+            "AVPlayer", "AVPlayerLayer", "AVRoutePickerView", "CGColor", "MPNowPlayingInfoCenter", "MPRemoteCommandCenter"
             "NSApplication", "NSColor", "NSCursor", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSSavePanel", "NSView"
             "URL", "action", "addItem:", "addSubview:positioned:relativeTo:", "addTarget:action:", "alloc", "blackColor"
-            "blood_mac_nswindow", "bloodtv_media_*", "bloodtv_menu_*", "bounds", "center", "contentView", "defaultCenter"
+            "blood_mac_nswindow", "bloodtv_media_*", "bloodtv_menu_*", "bounds", "center", "contentView", "defaultCenter", "frame"
             "initWithFrame:", "initWithTitle:", "initWithTitle:action:keyEquivalent:", "insertItem:atIndex:"
-            "isKindOfClass:", "isReadyForDisplay", "itemAtIndex:", "mainMenu", "nextTrackCommand", "numberOfItems"
-            "openPanel", "path", "pauseCommand", "playCommand", "playerLayerWithPlayer:"
+            "isHidden", "isKindOfClass:", "isReadyForDisplay", "itemAtIndex:", "mainMenu", "nextTrackCommand", "numberOfItems"
+            "openPanel", "path", "pauseCommand", "playCommand", "player", "playerLayerWithPlayer:", "playerWithPlayerItem:"
             "previousTrackCommand", "removeFromSuperview", "removeTarget:", "runModal", "savePanel", "separatorItem"
-            "setAction:", "setAutoresizingMask:", "setBackgroundColor:", "setEnabled:", "setHiddenUntilMouseMoves:"
+            "setAction:", "setAutoresizingMask:", "setBackgroundColor:", "setEnabled:", "setFrame:", "setHidden:", "setHiddenUntilMouseMoves:"
             "setLayer:", "setMainMenu:", "setMessage:", "setNameFieldStringValue:", "setNowPlayingInfo:"
             "setPlaybackState:", "setPlayer:", "setPrompt:", "setStyleMask:", "setSubmenu:", "setTarget:", "setTitle:"
-            "setWantsLayer:", "sharedApplication", "sharedCommandCenter", "styleMask", "submenu", "subviews", "title"
+            "setWantsLayer:", "sharedApplication", "sharedCommandCenter", "styleMask", "submenu", "subviews", "superview", "title"
             "toggleFullScreen:", "togglePlayPauseCommand"
         ]
-        macos: Link { frameworks: ["AppKit", "AVFoundation", "MediaPlayer", "QuartzCore"] }
+        macos: Link { frameworks: ["AppKit", "AVFoundation", "AVKit", "MediaPlayer", "QuartzCore"] }
     }
 }
