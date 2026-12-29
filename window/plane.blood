@@ -23,6 +23,10 @@ pub shareable extern service Layers {
     @objc("blackColor") priv fn black(c: mackit.base.Ref) -> mackit.base.Ref
     @objc("CGColor") priv fn cg_color(color: mackit.base.Ref) -> mackit.base.Ref
     @objc("setBackgroundColor:") priv fn set_bg(layer: mackit.base.Ref, cg: mackit.base.Ref)
+    @objc_class("AVRoutePickerView") priv fn c_route_picker() -> mackit.base.Ref
+    @objc("setPlayer:") priv fn set_route_player(picker: mackit.base.Ref, player: Option<mackit.base.Ref>)
+    @objc("setHidden:") priv fn set_hidden(view: mackit.base.Ref, on: u8)
+    @objc("setFrame:") priv fn set_frame(view: mackit.base.Ref, move at: Rect)
 }
 
 /// `NSViewWidthSizable | NSViewHeightSizable` and `NSWindowBelow`.

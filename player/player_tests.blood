@@ -10,7 +10,7 @@ test "Moment.seconds handles valid, invalid, indefinite, and zero-scale CMTime v
     assert Moment { value: 1000, scale: 0, flags: 1, epoch: 0 }.seconds() == 0.0
 }
 
-test "MacPlayer open, raw, tend, state, pause, play, volume, mute, and idempotent close" {
+test "MacPlayer keeps its AVPlayer across item swaps and rejects swaps after close" {
     provide { Av, mackit.base.Cf } {
         // Empty URL returns None
         assert MacPlayer.open("", 1.0, false) is .None
@@ -19,9 +19,18 @@ test "MacPlayer open, raw, tend, state, pause, play, volume, mute, and idempoten
         let opened = MacPlayer.open("http://127.0.0.1:9/live.m3u8", 0.8, false)
         assert opened is .Some(_)
         if move opened is .Some(p) {
-            assert p.raw().address() != 0
+            let player_addr = p.raw().address()
+            assert player_addr != 0
+            assert !p.is_external()
             p.tend()
             let _ = p.state()
+            p.pause()
+            assert !p.swap("ftp://127.0.0.1/live.m3u8")
+            assert !p.wants_play
+            assert p.raw().address() == player_addr
+            assert p.swap("http://127.0.0.1:9/next.m3u8")
+            assert p.raw().address() == player_addr
+            assert p.wants_play && !p.started
             p.pause()
             assert !p.wants_play
             p.play()
@@ -39,6 +48,9 @@ test "MacPlayer open, raw, tend, state, pause, play, volume, mute, and idempoten
             p.select_subtitle(.None)
             p.close()
             // Calling methods after close is safe and idempotent
+            assert !p.swap("http://127.0.0.1:9/next.m3u8")
+            assert !p.is_external()
+            assert !p.wants_play
             p.tend()
             p.play()
             p.pause()

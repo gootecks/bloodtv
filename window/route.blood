@@ -1,0 +1,48 @@
+/// Native AirPlay route picker (`AVRoutePickerView`) mounted above Blood's UiMetalView.
+/// The picker is bound to one AVPlayer, so choosing an AirPlay device sends that player's video there.
+namespace bloodtv.window
+
+/// `NSWindowAbove`
+priv const ABOVE: i64 = 1
+
+@derive(Copy)
+pub struct RoutePicker {
+    priv view: mackit.base.Ref
+    priv root: mackit.base.Ref
+}
+
+/// Mounts a hidden AirPlay picker bound to `player` in window `host`; `place` shows it.
+pub fn RoutePicker.open(host: u64, player: mackit.base.Ref) -> Option<RoutePicker> needs { mackit.base.Cf, AppKit, Layers } {
+    let pool = mackit.base.Cf.push()
+    defer mackit.base.Cf.pop(pool)
+    let win = AppKit.window_of(host)?
+    let root = Layers.content_view(win)?
+    let at = Rect { at: Point { x: 0.0, y: 0.0 }, size: Size { w: 0.0, h: 0.0 } }
+    let view = Layers.init_frame(mackit.base.Cf.alloc(Layers.c_route_picker()), at)
+    Layers.set_route_player(view, .Some(player))
+    Layers.set_hidden(view, 1)
+    Layers.add_subview(root, view, ABOVE, .None)
+    .Some(RoutePicker { view, root })
+}
+
+/// Shows the picker over the UI slot at top-left `(x, y)`, size `w` x `h`, in window points.
+pub fn RoutePicker.place(p: RoutePicker, x: f64, y: f64, w: f64, h: f64) needs { AppKit, Layers } {
+    let b = AppKit.bounds(p.root)
+    Layers.set_frame(p.view, picker_frame(b.size.h, x, y, w, h))
+    Layers.set_hidden(p.view, 0)
+}
+
+/// Converts a top-left UI rect to the bottom-left AppKit frame of a view of height `root_h`.
+pub fn picker_frame(root_h: f64, x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect { at: Point { x, y: root_h - y - h }, size: Size { w, h } }
+}
+
+pub fn RoutePicker.set_visible(p: RoutePicker, on: bool) needs { Layers } {
+    Layers.set_hidden(p.view, if on { 0 } else { 1 })
+}
+
+pub fn RoutePicker.close(p: RoutePicker) needs { mackit.base.Cf, Layers } {
+    Layers.remove(p.view)
+    Layers.set_route_player(p.view, .None)
+    mackit.base.Cf.release(p.view)
+}

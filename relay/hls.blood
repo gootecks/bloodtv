@@ -1,0 +1,120 @@
+/// AirPlay receivers fetch playlists over HTTP. Keep provider URLs (often containing
+/// credentials) on the Mac, and accept only targets issued for this channel.
+namespace bloodtv.relay
+
+priv fn seal_target(url: str, key: [u8], route: str) -> Option<str> needs { std.sys.Random } {
+    let .Ok(nonce) = try std.sys.Random.bytes(12) else { return .None }
+    let sealed = std.bytes.Bytes.with_capacity(url.len() + 16)
+    if (try std.crypto.aes_gcm_seal(key, nonce, std.bytes.of_str(route), std.bytes.of_str(url), mut sealed)) is .Err(_) { return .None }
+    .Some("${std.enc.hex_str(nonce)}${std.enc.hex_str(sealed.view_of())}")
+}
+
+priv fn open_target(token: str, key: [u8], route: str) -> Option<str> {
+    let .Ok(bytes) = try std.enc.hex_decode_vec(token) else { return .None }
+    if bytes.len() < 12 + 16 { return .None }
+    let data = bytes.view_of()
+    let plain = std.bytes.Bytes.new()
+    if (try std.crypto.aes_gcm_open(key, data[0..12], std.bytes.of_str(route), data[12..], mut plain)) is .Err(_) { return .None }
+    (try plain.to_str()).ok()
+}
+
+priv fn answer_hls_proxy(r: Relay, client: std.os.Fd, gen: u64, query: str, head_only: bool) needs { std.sys.Net, std.sys.Random, std.sys.Clock, bloodtv.sources.Net, mackit.base.Cf, mackit.base.Runtime } {
+    let channel: Option<(str, str, str, str)> = r.state.with_mutex { st =>
+        if st.gen != gen || st.is_ts || st.url.is_empty() { .None } else {
+            .Some((if query.is_empty() { st.url.clone() } else { "" }, st.user_agent.clone(), st.referrer.clone(), st.host.clone()))
+        }
+    }
+    let .Some((root, ua, rf, host)) = channel else {
+        send_http(client, 404, "text/plain", [], head_only)
+        return
+    }
+    let route = "http://${host}:${r.port}/s/${route_token(r, gen)}/${gen}/hls"
+    let target: Option<str> = if query.is_empty() { .Some(root) } else {
+        open_target(query_param(query, "u") ?? "", r.hls_key, route)
+    }
+    let .Some(target_url) = target else {
+        send_http(client, 400, "text/plain", [], head_only)
+        return
+    }
+    let opts = bloodtv.sources.RequestOpts { user_agent: ua, referrer: rf, max_bytes: 33_554_432, timeout_secs: 25.0 }
+    let res = try bloodtv.sources.fetch_url(target_url, opts, { => !r.is_stopping() && r.current_gen() == gen })
+    let .Ok(reply) = res else {
+        send_http(client, 502, "text/plain", [], head_only)
+        return
+    }
+    // Variant URLs can be extensionless and served as application/octet-stream.
+    if std.bytes.starts_with(reply.body.view_of(), std.bytes.of_str("#EXTM3U")) ||
+        bloodtv.core.ascii_lower(reply.content_type).contains("mpegurl") ||
+        bloodtv.core.ascii_lower(reply.final_url).contains(".m3u8") {
+        if (try std.text.from_utf8_slice(reply.body.view_of())) is .Ok(text) && rewrite_hls_playlist(text, reply.final_url, route, r.hls_key) is .Some(rewritten) {
+            send_http(client, 200, MIME_HLS, std.bytes.of_str(rewritten), head_only)
+        } else {
+            send_http(client, 502, "text/plain", [], head_only)
+        }
+        return
+    }
+    let mime = if reply.content_type.is_empty() { MIME_BIN } else { reply.content_type }
+    send_http(client, 200, mime, reply.body.view_of(), head_only)
+}
+
+/// Rewrite variant manifests, keys and segments. Never fall back to an unprotected URL.
+priv fn rewrite_hls_playlist(text: str, base_url: str, route: str, key: [u8]) -> Option<str> needs { std.sys.Random } {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        let start: u64 = 0
+        let end = line.len()
+        if line.starts_with("#") {
+            let .Ok(idx) = try line.find("URI=\"") else {
+                out.push_str(line)
+                out.push_byte('\n')
+                continue
+            }
+            start = idx + 5
+            end = (try line.find_from("\"", start)).ok()?
+        }
+        if !line.is_empty() {
+            let target = seal_target(resolve_url(base_url, line[start..end].clone()), key, route)?
+            out.push_str(line[0..start].clone())
+            out.push_str(route)
+            out.push_str("?u=")
+            out.push_str(target)
+            out.push_str(line[end..].clone())
+        }
+        out.push_byte('\n')
+    }
+    (try out.to_str()).ok()
+}
+
+/// Resolves a relative HLS URI against a base URL.
+pub fn resolve_url(base: str, rel: str) -> str {
+    if rel.starts_with("http://") || rel.starts_with("https://") { return rel.clone() }
+    if rel.starts_with("//") {
+        let scheme = if base.starts_with("http://") { "http:" } else { "https:" }
+        return "${scheme}${rel}"
+    }
+    if rel.starts_with("/") { return "${url_origin(base)}${rel}" }
+    "${url_dir(base)}${rel}"
+}
+
+priv fn url_origin(url: str) -> str {
+    let .Ok(scheme_end) = (try url.find("://")) else { return "" }
+    let host_start = scheme_end + 3
+    match (try url.find_from("/", host_start)) {
+        .Ok(slash) => url[0..slash].clone()
+        .Err(_) => url.clone()
+    }
+}
+
+priv fn url_dir(url: str) -> str {
+    let clean_end = url.len()
+    if (try url.find("?")) is .Ok(q) && q < clean_end { clean_end = q }
+    let clean = url[0..clean_end].clone()
+    let b = std.bytes.of_str(clean)
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' { return clean[0..(i + 1)].clone() }
+    }
+    "${clean}/"
+}

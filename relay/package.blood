@@ -1,4 +1,4 @@
-/// Localhost-only HTTP relay turning raw MPEG-TS live streams into HLS segments and proxying HLS with custom headers.
+/// LAN HTTP relay turning raw MPEG-TS live streams into HLS segments and proxying HLS with custom headers.
 Package {
     name: "bloodtv.relay"
     caps: [.Clock, .Net, .Random, .Scheduler]
@@ -8,4 +8,5 @@ Package {
         Dep { name: "bloodtv.sources", caps: [.Clock], allow_ffi: true }
         Dep { name: "mackit.base", source: .Git { url: "https://github.com/erik-kroon/mackit.git", tag: "v0.1.0", path: "base" }, allow_ffi: true }
     ]
+    ffi: Ffi { symbols: ["getpeername", "setsockopt"] }
 }

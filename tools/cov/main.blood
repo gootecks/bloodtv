@@ -5,6 +5,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     provide {
         std.tasks.PoolTasks,
         ui.WindowHost,
+        bloodtv.relay.Sock,
         bloodtv.sources.Net,
         bloodtv.player.Av,
         bloodtv.window.AppKit,
@@ -262,16 +263,14 @@ priv fn send_rel(ch: std.sync.Channel<bloodtv.relay.Relay>, move r: bloodtv.rela
     match ch.send(move r) { .Ok(_) => {}, .Err(.Full { item }) => item.release(), .Err(.Closed { item }) => item.release() }
 }
 
-priv fn run_relay_suite() needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks, bloodtv.sources.Net, mackit.base.Cf, mackit.base.Runtime } {
-    let _ = bloodtv.relay.hex_decode("4142")
-    let _ = bloodtv.relay.hex_decode("a")
-    let _ = bloodtv.relay.hex_decode("zz")
+priv fn run_relay_suite() needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks, bloodtv.relay.Sock, bloodtv.sources.Net, mackit.base.Cf, mackit.base.Runtime } {
+    let _ = bloodtv.relay.ipv4_of_sockaddr([16u8, 2u8, 0u8, 80u8, 10u8, 0u8, 0u8, 1u8], 16)
+    let _ = bloodtv.relay.ipv4_of_sockaddr([16u8, 30u8, 0u8, 80u8, 10u8, 0u8, 0u8, 1u8], 16)
     let _ = bloodtv.relay.resolve_url("https://a/b/c.m3u8?x=1", "d.ts")
     let _ = bloodtv.relay.resolve_url("https://a/b/c.m3u8", "/root.ts")
     let _ = bloodtv.relay.resolve_url("http://a/c.m3u8", "//cdn/x.ts")
     let _ = bloodtv.relay.resolve_url("https://onlyhost", "/p.ts")
     let _ = bloodtv.relay.resolve_url("https://a/c.m3u8", "http://abs/x.ts")
-    let _ = bloodtv.relay.rewrite_hls_playlist("#EXTM3U\n#EXT-X-KEY:URI=\"k.bin\"\n\ns.ts\n", "https://a/b/i.m3u8", "http://127.0.0.1:1/hls?u=")
 
     // Test serve_local_only
     let open1: Option<(bloodtv.relay.Relay, std.os.Fd)> = try bloodtv.relay.Relay.open()
@@ -320,6 +319,9 @@ priv fn run_relay_suite() needs { std.sys.Net, std.sys.Random, std.sys.Clock, st
     let open2: Option<(bloodtv.relay.Relay, std.os.Fd)> = try bloodtv.relay.Relay.open()
     let .Some((relay, r_l)) = move open2 else { return }
     defer { relay.stop(); relay.release(); std.sys.Net.close_quiet(move r_l) }
+    relay.set_remote(true)
+    assert relay.admits(relay.current_gen(), false)
+    relay.set_remote(false)
     let _ = relay.prepare(bloodtv.core.Channel { name: "D1", url: "https://ex/a.m3u8" })
     let _ = relay.prepare(bloodtv.core.Channel { name: "D2", url: "https://ex/a.mp4" })
     let ch2 = std.sync.Channel.new<bloodtv.relay.Relay>(4)
@@ -376,13 +378,11 @@ priv fn run_relay_suite() needs { std.sys.Net, std.sys.Random, std.sys.Clock, st
 
             let (hu, _) = relay.prepare(bloodtv.core.Channel { name: "H", url: "http://127.0.0.1:${up_port}/up.m3u8", user_agent: "UA" })
             let hp = hu[((try hu.find("/s/")).ok() ?? 0)..].clone()
-            let hr = hp[0..((try hp.find("?")).ok() ?? hp.len())].clone()
-            let _ = http_raw(relay.port, "GET", hp)
-            let _ = http_raw(relay.port, "GET", "${hr}?u=${bloodtv.relay.hex_encode("http://127.0.0.1:${up_port}/chunk.ts")}")
-            let _ = http_raw(relay.port, "GET", hr)
-            let _ = http_raw(relay.port, "GET", "${hr}?u=bad")
-            let _ = http_raw(relay.port, "GET", "${hr}?u=${bloodtv.relay.hex_encode("ftp://bad")}")
-            let _ = http_raw(relay.port, "POST", hr)
+            let manifest = http_raw(relay.port, "GET", hp)
+            let token = manifest.split("${hu}?u=").get_cloned(1) ?? ""
+            assert http_raw(relay.port, "GET", "${hp}?u=${token.trim()}").ends_with("DATA")
+            let _ = http_raw(relay.port, "GET", "${hp}?u=bad")
+            let _ = http_raw(relay.port, "POST", hp)
             let _ = http_raw(relay.port, "GET", "/bad/x")
 
             let (tu, _) = relay.prepare(bloodtv.core.Channel { name: "T", url: "http://127.0.0.1:${up_port}/stream.ts" })
@@ -438,7 +438,11 @@ priv fn run_player_suite() needs { bloodtv.player.Av, mackit.base.Cf } {
     assert bloodtv.player.Moment { value: 0, scale: 0, flags: 0, epoch: 0 }.seconds() == 0.0
     assert bloodtv.player.MacPlayer.open("", 1.0, false) is .None
     if move bloodtv.player.MacPlayer.open("http://127.0.0.1:9/live.m3u8", 0.8, false) is .Some(p) {
-        let _ = p.raw()
+        let address = p.raw().address()
+        let _ = p.is_external()
+        assert !p.swap("ftp://127.0.0.1/live.m3u8")
+        assert p.swap("http://127.0.0.1:9/next.m3u8")
+        assert p.raw().address() == address
         p.tend()
         let _ = p.state()
         p.pause()
@@ -453,6 +457,7 @@ priv fn run_player_suite() needs { bloodtv.player.Av, mackit.base.Cf } {
         p.select_subtitle(.Some(0))
         p.select_subtitle(.None)
         p.close()
+        assert !p.is_external() && !p.swap("http://127.0.0.1:9/closed.m3u8")
         p.tend(); p.play(); p.pause(); p.set_volume(0.1); p.set_muted(false); let _ = p.state(); p.close()
     }
 }
@@ -494,6 +499,13 @@ priv fn run_window_suite() needs { ui.WindowHost, bloodtv.player.Av, bloodtv.win
         let host = r.window_handle(.Main)
         if host != 0 {
             let _ = bloodtv.window.is_fullscreen(host)
+            assert bloodtv.window.picker_frame(700.0, 10.0, 20.0, 30.0, 26.0).at.y == 654.0
+            if bloodtv.window.RoutePicker.open(host, p.raw()) is .Some(picker) {
+                picker.place(10.0, 20.0, 30.0, 26.0)
+                picker.set_visible(false)
+                picker.set_visible(true)
+                picker.close()
+            }
             if bloodtv.window.Plane.open(host, p.raw()) is .Some(plane) {
                 let _ = plane.is_ready()
                 plane.close()
@@ -616,6 +628,7 @@ priv fn run_app_suite() needs { bloodtv.Runtime } {
     let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let _ = bloodtv.render_look("guide", std.path.join(tmp, "cov_guide.png"))
     let _ = bloodtv.render_look("tvguide", std.path.join(tmp, "cov_tvguide.png"))
+    let _ = bloodtv.airplay_slot_id()
     let _ = bloodtv.render_look("player", std.path.join(tmp, "cov_player.png"))
     let _ = bloodtv.render_look("dialog", std.path.join(tmp, "cov_dialog.png"))
     let _ = bloodtv.render_look("xtream", std.path.join(tmp, "cov_xtream.png"))

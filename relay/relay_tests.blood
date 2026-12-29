@@ -70,14 +70,7 @@ priv fn send_relay_ch(ch: std.sync.Channel<Relay>, move r: Relay) {
     }
 }
 
-test "hex_encode, hex_decode, and error descriptions cover all valid & invalid paths" {
-    let url = "https://iptv.example:8080/live/ch1.m3u8?token=a&b=2"
-    let enc = hex_encode(url)
-    assert hex_decode(enc) == .Some(url)
-    assert hex_decode("4142") == .Some("AB")
-    assert hex_decode("abc") is .None
-    assert hex_decode("zz") is .None
-
+test "relay error descriptions" {
     assert describe_net_error(.BadUrl).contains("Invalid")
     assert describe_net_error(.Offline).contains("connect")
     assert describe_net_error(.TimedOut).contains("timed out")
@@ -104,9 +97,22 @@ test "resolve_url and rewrite_hls_playlist cover all URI forms" {
 #EXTINF:4.0,
 seg1.ts
 """
-    let out = rewrite_hls_playlist(m3u8, "https://cdn.example/live/index.m3u8", "http://127.0.0.1:9999/s/abc/1/hls?u=")
-    assert out.contains("URI=\"http://127.0.0.1:9999/s/abc/1/hls?u=${hex_encode("https://cdn.example/live/key.bin")}\"")
-    assert out.contains("http://127.0.0.1:9999/s/abc/1/hls?u=${hex_encode("https://cdn.example/live/seg1.ts")}")
+    provide { std.sys.Random.Live } {
+        let key = std.sys.Random.bytes(32)?
+        let route = "http://192.168.1.9:9999/s/abc/1/hls"
+        let out = rewrite_hls_playlist(m3u8, "https://cdn.example/live/index.m3u8", route, key) ?? ""
+        assert out.contains("URI=\"${route}?u=") && !out.contains("cdn.example")
+        let tokens = out.split("${route}?u=")
+        assert tokens.len() == 3
+        let key_token = tokens[1].split("\"")[0].clone()
+        let segment = tokens[2].trim().clone()
+        assert open_target(key_token, key, route) == .Some("https://cdn.example/live/key.bin")
+        assert open_target(segment, key, route) == .Some("https://cdn.example/live/seg1.ts")
+        assert open_target(segment, key, "${route}2") is .None
+        assert open_target("${segment}00", key, route) is .None
+        assert open_target("nothex", key, route) is .None
+        assert open_target("00", key, route) is .None
+    }
 }
 
 test "relay prepare chooses direct vs HLS proxy vs TS segmenter cleanly" {
@@ -128,16 +134,63 @@ test "relay prepare chooses direct vs HLS proxy vs TS segmenter cleanly" {
 
         let hls_ua = bloodtv.core.Channel { name: "UA HLS", url: "https://cdn.example/live.m3u8", user_agent: "VLC/3.0" }
         let (u2, b2) = relay.prepare(hls_ua)
-        assert u2.starts_with("http://127.0.0.1:") && u2.contains("/hls?u=") && b2 == "HLS Relay"
+        let lan = detect_lan_ipv4()
+        assert u2.starts_with("http://${lan}:${relay.port}/") && u2.ends_with("/hls") && b2 == "HLS Relay"
 
         let ts = bloodtv.core.Channel { name: "Raw TS", url: "http://iptv.example/live/101.ts" }
         let (u3, b3) = relay.prepare(ts)
-        assert u3.starts_with("http://127.0.0.1:") && u3.ends_with("/live.m3u8") && b3 == "TS -> HLS Relay"
+        assert u3.starts_with("http://${lan}:${relay.port}/") && u3.ends_with("/live.m3u8") && b3 == "TS -> HLS Relay"
+    }
+}
+
+test "relay serves other LAN devices only while remote playback is on" {
+    let tv = std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 50u8])
+    let mac = std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 9u8])
+    assert is_own_address(mac, [mac])
+    assert !is_own_address(tv, [mac])
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let (relay, listener) = Relay.open()?
+        defer { relay.release(); std.sys.Net.close_quiet(move listener) }
+        let gen = relay.current_gen()
+        assert relay.admits(gen, true)
+        assert !relay.admits(gen, false)
+        relay.set_remote(true)
+        assert relay.admits(gen, false)
+        relay.stop_stream()
+        assert !relay.admits(gen, false)
+        relay.stop()
+        assert !relay.admits(relay.current_gen(), true)
+    }
+}
+
+test "relay decodes the peer address from a Darwin sockaddr_in" {
+    let sin: [u8] = [16u8, 2u8, 0x1Fu8, 0x90u8, 192u8, 168u8, 1u8, 50u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert ipv4_of_sockaddr(sin, 16) is .Some(ip) && ip.text() == "192.168.1.50"
+    let v6_family: [u8] = [28u8, 30u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert ipv4_of_sockaddr(v6_family, 28) is .None
+    assert ipv4_of_sockaddr(sin, 4) is .None
+}
+
+test "relay remote access toggles and is shared across handles" {
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let (relay, listener) = Relay.open()?
+        let other = relay.share()
+        defer {
+            other.release()
+            relay.stop()
+            relay.release()
+            std.sys.Net.close_quiet(move listener)
+        }
+        assert !other.remote_allowed()
+        relay.set_remote(true)
+        assert other.remote_allowed()
+        relay.set_remote(false)
+        assert !other.remote_allowed()
     }
 }
 
 test "relay serves live.m3u8, seg-1.ts, HEAD, 404, 405 over loopback HTTP" {
-    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Sock } {
         let (relay, listener) = Relay.open()?
         defer {
             relay.stop()
@@ -200,7 +253,7 @@ test "relay serves live.m3u8, seg-1.ts, HEAD, 404, 405 over loopback HTTP" {
 }
 
 test "relay full serve + run_pump + HLS proxy end-to-end over loopback" {
-    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks, bloodtv.sources.Net, mackit.base.Cf, mackit.base.Runtime } {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Sock, bloodtv.sources.Net, mackit.base.Cf, mackit.base.Runtime } {
         let up_listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move up_listener)
         let up_port = std.sys.Net.local_port(up_listener)?
@@ -238,8 +291,12 @@ test "relay full serve + run_pump + HLS proxy end-to-end over loopback" {
                                 let _ = try std.sys.Net.recv_upto(c, mut req, 2048)
                                 let rtxt = req.to_str() ?? ""
                                 if rtxt.contains("/up.m3u8") {
-                                    let body = "#EXTM3U\n#EXTINF:2.0,\nchunk.ts\n"
+                                    let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=123456\nvariant\n"
                                     let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+                                    let _ = try std.sys.Net.send(c, std.bytes.of_str(resp))
+                                } else if rtxt.contains("/variant") {
+                                    let body = "#EXTM3U\n#EXTINF:2.0,\nchunk.ts\n"
+                                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
                                     let _ = try std.sys.Net.send(c, std.bytes.of_str(resp))
                                 } else if rtxt.contains("/chunk.ts") {
                                     let resp = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDATA"
@@ -284,12 +341,14 @@ test "relay full serve + run_pump + HLS proxy end-to-end over loopback" {
                 let hls_path = hls_local[p_idx..].clone()
                 let resp_m3u8 = http_get_raw(r_port, "GET", hls_path)
 
-                let q_idx = (try hls_path.find("?")).ok() ?? hls_path.len()
-                let hls_route = hls_path[0..q_idx].clone()
-                let resp_chunk = http_get_raw(r_port, "GET", "${hls_route}?u=${hex_encode("http://127.0.0.1:${up_port}/chunk.ts")}")
-                let resp_400a = http_get_raw(r_port, "GET", hls_route)
-                let resp_400b = http_get_raw(r_port, "GET", "${hls_route}?u=nothex")
-                let resp_405 = http_get_raw(r_port, "POST", hls_route)
+                let variant = resp_m3u8.split("${hls_local}?u=").get_cloned(1) ?? ""
+                let nested = http_get_raw(r_port, "GET", "${hls_path}?u=${variant.trim()}")
+                let token = nested.split("${hls_local}?u=").get_cloned(1) ?? ""
+                let resp_chunk = http_get_raw(r_port, "GET", "${hls_path}?u=${token.trim()}")
+                let raw_url = "http://127.0.0.1:${up_port}/chunk.ts"
+                let resp_400a = http_get_raw(r_port, "GET", "${hls_path}?u=${std.enc.hex_str(std.bytes.of_str(raw_url))}")
+                let resp_400b = http_get_raw(r_port, "GET", "${hls_path}?u=nothex")
+                let resp_405 = http_get_raw(r_port, "POST", hls_path)
                 let resp_404 = http_get_raw(r_port, "GET", "/bad/route")
 
                 let ts_ch = bloodtv.core.Channel { name: "Pump TS", url: "http://127.0.0.1:${up_port}/stream.ts" }
@@ -304,7 +363,9 @@ test "relay full serve + run_pump + HLS proxy end-to-end over loopback" {
                 std.tasks.Task.join_ok(move http_task)
                 std.tasks.Task.join_ok(move pump_task)
 
-                assert resp_m3u8.starts_with("HTTP/1.1 200 OK") && resp_m3u8.contains("/hls?u=${hex_encode("http://127.0.0.1:${up_port}/chunk.ts")}")
+                assert resp_m3u8.starts_with("HTTP/1.1 200 OK") && !variant.is_empty()
+                assert nested.contains("#EXTINF:2.0,") && !token.is_empty()
+                assert !nested.contains(std.enc.hex_str(std.bytes.of_str(raw_url)))
                 assert resp_chunk.starts_with("HTTP/1.1 200 OK") && resp_chunk.ends_with("DATA")
                 assert resp_400a.starts_with("HTTP/1.1 400")
                 assert resp_400b.starts_with("HTTP/1.1 400")
@@ -431,7 +492,7 @@ test "SyncServer stops after ten wrong codes, and at once when a client sends th
 }
 
 test "switching channels isolates stale generations from the new stream's bytes, segments, and playlist" {
-    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Sock } {
         let (relay, listener) = Relay.open()?
         defer {
             relay.stop()
@@ -478,6 +539,7 @@ test "switching channels isolates stale generations from the new stream's bytes,
                 }
 
                 let old_list = http_get_raw(port, "GET", old_path)
+                let wrong_token = http_get_raw(port, "GET", old_path.replace("/${old_gen}/live.m3u8", "/${new_gen}/live.m3u8"))
                 let old_seg = http_get_raw(port, "GET", old_path.replace("live.m3u8", "seg-1.ts"))
                 let new_list = http_get_raw(port, "GET", new_path)
                 let new_seg = http_get_raw(port, "GET", new_path.replace("live.m3u8", "seg-1.ts"))
@@ -493,6 +555,7 @@ test "switching channels isolates stale generations from the new stream's bytes,
                 std.tasks.Task.join_ok(move srv)
 
                 assert old_list.starts_with("HTTP/1.1 404")
+                assert wrong_token.starts_with("HTTP/1.1 404")
                 assert old_seg.starts_with("HTTP/1.1 404")
                 assert new_list.starts_with("HTTP/1.1 200 OK")
                 assert new_seg.starts_with("HTTP/1.1 200 OK")
@@ -566,7 +629,7 @@ priv fn wait_logged(log: Shared<Mutex<Vec<str>>>, line: str) -> bool needs { std
 }
 
 test "switching or stopping a channel hangs up its upstream connection and never reconnects it" {
-    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks, bloodtv.sources.Net, mackit.base.Cf, mackit.base.Runtime } {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Sock, bloodtv.sources.Net, mackit.base.Cf, mackit.base.Runtime } {
         let up_listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move up_listener)
         let up = "http://127.0.0.1:${std.sys.Net.local_port(up_listener)?}"

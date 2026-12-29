@@ -28,6 +28,8 @@ pub struct Watching {
     pub segments_ready: u64 = 0
     pub show_overlay: bool = true
     pub show_mini_guide: bool = false
+    /// Video is on an AirPlay device, so this window shows a card instead of video.
+    pub on_airplay: bool = false
     pub osd_idle_ticks: u64 = 0
     pub buffering_ticks: u64 = 0
     pub auto_retries: u64 = 0
